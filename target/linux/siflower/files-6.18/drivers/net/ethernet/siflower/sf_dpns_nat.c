@@ -1235,6 +1235,8 @@ static void dpns_nat_block_release(void *cb_priv)
 	struct dpns_nat_block *nb = cb_priv;
 
 	dpns_nat_flush(nb->priv, nb);
+	atomic_dec(&nb->priv->flowtables);
+	dpns_mr_reset(nb->priv);
 	kfree(nb);
 }
 
@@ -1303,6 +1305,8 @@ static int dpns_nat_setup_ft(struct dpns_priv *priv, struct net_device *dev,
 		flow_block_cb_incref(block_cb);
 		flow_block_cb_add(block_cb, f);
 		list_add_tail(&block_cb->driver_list, &priv->nat->block_cb_list);
+		atomic_inc(&priv->flowtables);
+		dpns_mr_reset(priv);
 		return 0;
 	case FLOW_BLOCK_UNBIND:
 		if (!block_cb)

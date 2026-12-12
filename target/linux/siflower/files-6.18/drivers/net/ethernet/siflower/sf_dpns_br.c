@@ -170,6 +170,7 @@ static void dpns_br_isolation_update(struct dpns_priv *priv)
 		}
 		dpns_se_port_l2_allow(priv, p, allow);
 	}
+	dpns_mr_update(priv);
 }
 
 /* the entry of @addr on VLAN @vid, or on any VLAN for a negative @vid */
@@ -560,6 +561,67 @@ static int dpns_mdb_sync(struct dpns_br *br, const u8 *addr, u16 vid)
 	return err;
 }
 
+/*
+ * The ports of @bridge that packets routed to it need to reach for the
+ * multicast address @addr on VLAN @vid (0 without VLAN filtering), and whether
+ * they send the VLAN @tagged. Fails when the bridge has receivers that the NPU
+ * can not reach, or ports that differ in the tag. RTNL.
+ */
+int dpns_br_mc_ports(struct dpns_priv *priv, struct net_device *bridge,
+		     const u8 *addr, u16 vid, u32 *ports, bool *tagged)
+{
+	struct dpns_br *br = priv->br;
+	struct dpns_mdb *m;
+	u32 bridge_ports, untagged = 0;
+	bool other;
+	int p;
+
+	ASSERT_RTNL();
+
+	*ports = 0;
+	*tagged = false;
+	if (!br)
+		return -EOPNOTSUPP;
+	bridge_ports = dpns_mdb_bridge_ports(br, bridge, &other);
+	if (other)
+		return -EOPNOTSUPP;
+	for (p = 0; p < DPNS_PHYS_PORTS; p++)
+		if (!(br->forwarding & BIT(p)) ||
+		    (vid && !test_bit(vid, br->vlans[p].member)))
+			bridge_ports &= ~BIT(p);
+
+	if (!br_multicast_enabled(bridge)) {
+		*ports = bridge_ports;
+		goto out;
+	}
+
+	*ports = br->mrouter & bridge_ports;
+	list_for_each_entry(m, &br->mdbs, node) {
+		if (m->bridge != bridge || m->vid != vid ||
+		    !ether_addr_equal(m->addr, addr))
+			continue;
+		for (p = 0; p < DPNS_PHYS_PORTS; p++) {
+			/* a receiver on the router itself */
+			if (m->host[p])
+				return -EOPNOTSUPP;
+			if (m->ports[p])
+				*ports |= BIT(p) & bridge_ports;
+		}
+	}
+
+out:
+	if (!vid)
+		return 0;
+	for (p = 0; p < DPNS_PHYS_PORTS; p++)
+		if (*ports & BIT(p) && test_bit(vid, br->vlans[p].untagged))
+			untagged |= BIT(p);
+	if (untagged && untagged != *ports)
+		return -EOPNOTSUPP;
+	*tagged = !untagged;
+
+	return 0;
+}
+
 /* the groups of @bridge, or of all bridges, after a change of it, RTNL */
 static void dpns_mdb_sync_bridge(struct dpns_br *br,
 				 const struct net_device *bridge)
@@ -569,6 +631,7 @@ static void dpns_mdb_sync_bridge(struct dpns_br *br,
 	list_for_each_entry(m, &br->mdbs, node)
 		if (!bridge || m->bridge == bridge)
 			dpns_mdb_sync(br, m->addr, m->vid);
+	dpns_mr_update(br->priv);
 }
 
 static bool dpns_mdb_unused(const struct dpns_mdb *m)
@@ -624,6 +687,7 @@ found:
 		list_del(&m->node);
 		kfree(m);
 	}
+	dpns_mr_update(br->priv);
 
 	/* the bridge marks the group of the port offloaded, or failed */
 	if (event == SWITCHDEV_PORT_OBJ_ADD &&

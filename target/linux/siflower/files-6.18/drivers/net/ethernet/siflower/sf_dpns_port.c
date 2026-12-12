@@ -185,6 +185,17 @@ static int dpns_netdev_event(struct notifier_block *nb, unsigned long event,
 	struct dpns_port *port;
 	int id;
 
+	switch (event) {
+	case NETDEV_UP:
+	case NETDEV_DOWN:
+	case NETDEV_CHANGEUPPER:
+	case NETDEV_CHANGEADDR:
+	case NETDEV_CHANGEMTU:
+		/* any device may be an interface of a multicast route */
+		dpns_mr_update(priv);
+		break;
+	}
+
 	id = dpns_port_id(bottom);
 	/*
 	 * the bridge multicast offload depends on the ports we do not offload:

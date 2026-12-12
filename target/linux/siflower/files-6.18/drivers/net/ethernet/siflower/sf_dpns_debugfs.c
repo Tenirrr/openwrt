@@ -7,6 +7,7 @@
  *   dpns/table  write "r ID INDEX [WORDS]" or "w ID INDEX W0 [W1 ...]";
  *               read returns the words of the last access
  *   dpns/flows  offloaded flows (one line per direction)
+ *   dpns/mroutes  multicast routes, and whether they are offloaded
  *
  * Numbers accept a 0x prefix. Register addresses are offsets in the DPNS
  * block.
@@ -215,6 +216,13 @@ static int dpns_acl_dbg_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(dpns_acl_dbg);
 
+static int dpns_mroutes_show(struct seq_file *s, void *unused)
+{
+	dpns_mr_show(s->private, s);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(dpns_mroutes);
+
 void dpns_debugfs_init(struct dpns_priv *priv)
 {
 	priv->debugfs = debugfs_create_dir("dpns", NULL);
@@ -223,6 +231,7 @@ void dpns_debugfs_init(struct dpns_priv *priv)
 	debugfs_create_file("table", 0600, priv->debugfs, priv, &dpns_table_fops);
 	debugfs_create_file("flows", 0400, priv->debugfs, priv, &dpns_flows_fops);
 	debugfs_create_file("acl", 0400, priv->debugfs, priv, &dpns_acl_dbg_fops);
+	debugfs_create_file("mroutes", 0400, priv->debugfs, priv, &dpns_mroutes_fops);
 }
 
 void dpns_debugfs_exit(struct dpns_priv *priv)

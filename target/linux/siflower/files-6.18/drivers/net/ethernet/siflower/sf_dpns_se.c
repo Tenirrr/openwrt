@@ -22,7 +22,8 @@
 #define IPORT_VT_EN			BIT(4)
 #define IPORT_DEFAULT_PORT		GENMASK(14, 10)
 #define IPORT_CML			GENMASK(16, 15)
-#define  IPORT_CML_NO_LEARNING		2
+#define  IPORT_CML_FORWARD		1
+#define  IPORT_CML_NO_LEARNING		2	/* to the host */
 #define IPORT_ACTION			GENMASK(18, 17)
 #define  IPORT_ACTION_FWD		2
 #define IPORT_VALID			BIT(19)
@@ -223,12 +224,24 @@ int dpns_se_port_qinq(struct dpns_priv *priv, unsigned int port, u16 svid,
 				EVXLT_WORDS);
 }
 
-static int dpns_se_init_tables(struct dpns_priv *priv)
+/*
+ * Packets from @port with an unknown source address go to the host, where the
+ * bridge learns the address, or with @forward are handled like the others.
+ */
+int dpns_se_port_unknown_src(struct dpns_priv *priv, unsigned int port,
+			     bool forward)
 {
 	u32 iport = IPORT_VT_EN | IPORT_VALID |
 		    FIELD_PREP(IPORT_DEFAULT_PORT, DPNS_HOST_PORT) |
-		    FIELD_PREP(IPORT_CML, IPORT_CML_NO_LEARNING) |
+		    FIELD_PREP(IPORT_CML, forward ? IPORT_CML_FORWARD :
+						    IPORT_CML_NO_LEARNING) |
 		    FIELD_PREP(IPORT_ACTION, IPORT_ACTION_FWD);
+
+	return dpns_table_write(priv, DPNS_TABLE_IVLAN_IPORT, port, &iport, 1);
+}
+
+static int dpns_se_init_tables(struct dpns_priv *priv)
+{
 	u32 tpid = ETH_P_8021Q, ptpid = ETH_P_8021Q << 16 | ETH_P_8021Q;
 	u32 lkp[EVLKP_WORDS] = {}, iso[L2ISO_WORDS] = {};
 	u32 act;
@@ -236,7 +249,7 @@ static int dpns_se_init_tables(struct dpns_priv *priv)
 	int ret = 0;
 
 	for (port = 0; port <= DPNS_HOST_PORT && !ret; port++) {
-		ret = dpns_table_write(priv, DPNS_TABLE_IVLAN_IPORT, port, &iport, 1);
+		ret = dpns_se_port_unknown_src(priv, port, false);
 		if (!ret)
 			ret = dpns_table_write(priv, DPNS_TABLE_EVLAN_OTPID, port, &tpid, 1);
 		if (!ret)

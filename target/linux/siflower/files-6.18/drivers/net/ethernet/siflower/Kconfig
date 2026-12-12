@@ -14,11 +14,12 @@ config NET_SIFLOWER_ETH_DPNS
 	tristate "Siflower DPNS driver"
 	depends on NET_SWITCHDEV
 	depends on BRIDGE || BRIDGE=n
+	depends on NETFILTER
 	help
 	  Support the Dataplane network subsystem (NPU) of SiFlower
 	  SF21A6826/SF21H8898 SoC: flowtable offload of routed and NAT flows,
-	  including VLAN and PPPoE WAN, and switching between the ports of a
-	  Linux bridge.
+	  including VLAN and PPPoE WAN, switching between the ports of a
+	  Linux bridge, and IPv4 multicast routing.
 
 config NET_SIFLOWER_ETH_XGMAC
 	tristate "Siflower Ethernet MAC driver"

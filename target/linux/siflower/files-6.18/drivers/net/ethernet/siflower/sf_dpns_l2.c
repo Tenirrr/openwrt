@@ -303,6 +303,40 @@ out:
 }
 
 /*
+ * Set the users of the entry of multicast address @addr on VLAN @vid, with
+ * the lock held; @mac is the entry, or NULL. Without users it is removed.
+ */
+static int dpns_mac_mc_update(struct dpns_priv *priv, struct dpns_mac *mac,
+			      const u8 *addr, u16 vid, u32 mdb_ports,
+			      unsigned int mroutes)
+{
+	/* the L3 stage knows the ports of a route, like for the own addresses */
+	u32 ports = mroutes ? BIT(DPNS_HOST_PORT) : mdb_ports;
+	bool host = mroutes;
+	int ret = 0;
+
+	if (!ports) {
+		if (mac)
+			dpns_mac_free(priv, mac);
+		return 0;
+	}
+
+	if (!mac) {
+		mac = dpns_mac_new(priv, addr, vid, ports, host, false);
+		if (IS_ERR(mac))
+			return PTR_ERR(mac);
+	} else if (mac->ports != ports || mac->host != host) {
+		mac->ports = ports;
+		mac->host = host;
+		ret = dpns_mac_write(priv, mac, mac->index);
+	}
+	mac->mdb_ports = mdb_ports;
+	mac->mroutes = mroutes;
+
+	return ret;
+}
+
+/*
  * The bridge forwards the multicast address @addr on VLAN @vid to @ports, the
  * host port included when the host needs the packets too. The entry is the
  * address's own: @ports 0 removes it.
@@ -312,29 +346,51 @@ int dpns_mac_mdb_set(struct dpns_priv *priv, const u8 *addr, u16 vid,
 {
 	struct dpns_l2 *l2 = priv->l2;
 	struct dpns_mac *mac;
-	int ret = 0;
+	int ret;
 
 	if (!is_multicast_ether_addr(addr) || is_broadcast_ether_addr(addr))
 		return -EINVAL;
 
 	mutex_lock(&l2->lock);
 	mac = dpns_mac_find(l2, addr, vid);
-	if (!ports) {
-		if (mac)
-			dpns_mac_free(priv, mac);
-	} else if (mac) {
-		if (mac->ports != ports) {
-			mac->ports = ports;
-			ret = dpns_mac_write(priv, mac, mac->index);
-		}
-	} else {
-		mac = dpns_mac_new(priv, addr, vid, ports, false, false);
-		if (IS_ERR(mac))
-			ret = PTR_ERR(mac);
-	}
+	ret = dpns_mac_mc_update(priv, mac, addr, vid, ports,
+				 mac ? mac->mroutes : 0);
 	mutex_unlock(&l2->lock);
 
 	return ret;
+}
+
+/*
+ * Send packets to the multicast address @addr, on any VLAN, through the L3
+ * stage, for one more route. Packets that match no route there go to the host,
+ * as do those the bridge would forward: one entry serves both.
+ */
+int dpns_mac_mroute_get(struct dpns_priv *priv, const u8 *addr)
+{
+	struct dpns_l2 *l2 = priv->l2;
+	struct dpns_mac *mac;
+	int ret;
+
+	mutex_lock(&l2->lock);
+	mac = dpns_mac_find(l2, addr, 0);
+	ret = dpns_mac_mc_update(priv, mac, addr, 0, mac ? mac->mdb_ports : 0,
+				 mac ? mac->mroutes + 1 : 1);
+	mutex_unlock(&l2->lock);
+
+	return ret;
+}
+
+void dpns_mac_mroute_put(struct dpns_priv *priv, const u8 *addr)
+{
+	struct dpns_l2 *l2 = priv->l2;
+	struct dpns_mac *mac;
+
+	mutex_lock(&l2->lock);
+	mac = dpns_mac_find(l2, addr, 0);
+	if (!WARN_ON(!mac || !mac->mroutes))
+		dpns_mac_mc_update(priv, mac, addr, 0, mac->mdb_ports,
+				   mac->mroutes - 1);
+	mutex_unlock(&l2->lock);
 }
 
 /* has entry @index been used since the last call? */
@@ -458,6 +514,19 @@ static u32 dpns_vlan_ports(const struct dpns_vlan *vlan)
 	return ports;
 }
 
+/* ports that multicast routed from the VLAN leaves */
+static u32 dpns_vlan_mc(const struct dpns_vlan *vlan)
+{
+	u32 ports = 0;
+	unsigned int i;
+
+	for (i = 0; i < DPNS_VLAN_PORTS; i++)
+		if (vlan->mc_refs[i])
+			ports |= BIT(i);
+
+	return ports;
+}
+
 /* write VLAN entry @index of both lookup tables, cleared without members */
 static int dpns_vlan_write(struct dpns_priv *priv, unsigned int index)
 {
@@ -480,7 +549,7 @@ static int dpns_vlan_write(struct dpns_priv *priv, unsigned int index)
 		DPNS_SET(elkp, EVLKP_VALID, 1);
 		DPNS_SET(elkp, EVLKP_STP, GENMASK(EVLKP_STP_LEN - 1, 0));
 		DPNS_SET(elkp, EVLKP_UNTAGGED, vlan->untagged & ports);
-		DPNS_SET(elkp, EVLKP_PORTS, ports);
+		DPNS_SET(elkp, EVLKP_PORTS, ports | dpns_vlan_mc(vlan));
 		DPNS_SET(elkp, EVLKP_VID, vlan->vid);
 	}
 
@@ -631,6 +700,43 @@ int dpns_vlan_untagged(struct dpns_priv *priv, u16 vid, unsigned int port,
 		break;
 	}
 	mutex_unlock(&l2->lock);
+	return ret;
+}
+
+/*
+ * Multicast is routed from VLAN @vid to the ports @add, and no longer to @del.
+ * The NPU looks up the VLAN these packets came from when they leave, not the
+ * one of the output interface: the ports become egress members of it, which
+ * does not let them send to the VLAN. The input port has a reference on it.
+ */
+int dpns_vlan_mc_ports(struct dpns_priv *priv, u16 vid, u32 add, u32 del)
+{
+	struct dpns_l2 *l2 = priv->l2;
+	struct dpns_vlan *vlan;
+	int i, p, ret = -ENOENT;
+	u32 old;
+
+	/* every port is a member of VID 0 */
+	if (!vid)
+		return 0;
+
+	mutex_lock(&l2->lock);
+	for (i = 1; i < DPNS_VLAN_ENTRIES; i++) {
+		vlan = &l2->vlan[i];
+		if (vlan->vid != vid || !dpns_vlan_ports(vlan))
+			continue;
+		old = dpns_vlan_mc(vlan);
+		for (p = 0; p < DPNS_VLAN_PORTS; p++) {
+			if (add & BIT(p))
+				vlan->mc_refs[p]++;
+			if (del & BIT(p) && !WARN_ON(!vlan->mc_refs[p]))
+				vlan->mc_refs[p]--;
+		}
+		ret = old == dpns_vlan_mc(vlan) ? 0 : dpns_vlan_write(priv, i);
+		break;
+	}
+	mutex_unlock(&l2->lock);
+
 	return ret;
 }
 

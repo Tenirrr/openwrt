@@ -5,6 +5,7 @@
 #ifndef __SF_DPNS_H__
 #define __SF_DPNS_H__
 
+#include <linux/atomic.h>
 #include <linux/io.h>
 #include <linux/mutex.h>
 #include <linux/netdevice.h>
@@ -18,6 +19,7 @@ struct dpns_l2;
 struct dpns_nat;
 struct dpns_br;
 struct dpns_acl;
+struct dpns_mr;
 struct reset_control;
 struct seq_file;
 struct xgmac_dma_priv;
@@ -86,6 +88,9 @@ struct dpns_priv {
 	struct dpns_nat *nat;
 	struct dpns_br *br;
 	struct dpns_acl *acl;
+	struct dpns_mr *mr;
+	/* flowtables with hardware offload */
+	atomic_t flowtables;
 
 	/* serializes the search engine table access window */
 	spinlock_t table_lock;
@@ -133,6 +138,8 @@ int dpns_se_port_l2_allow(struct dpns_priv *priv, unsigned int port, u32 ports);
 int dpns_se_port_pvid(struct dpns_priv *priv, unsigned int port, u16 pvid);
 int dpns_se_port_qinq(struct dpns_priv *priv, unsigned int port, u16 svid,
 		      u16 cvid);
+int dpns_se_port_unknown_src(struct dpns_priv *priv, unsigned int port,
+			     bool forward);
 int dpns_tmu_init(struct dpns_priv *priv);
 int dpns_tmu_setup_tc(void *npu, struct net_device *dev,
 		      enum tc_setup_type type, void *type_data);
@@ -153,9 +160,16 @@ int dpns_acl_init(struct dpns_priv *priv);
 void dpns_acl_exit(struct dpns_priv *priv);
 void dpns_acl_show(struct dpns_priv *priv, struct seq_file *s);
 void dpns_br_exit(struct dpns_priv *priv);
+int dpns_br_mc_ports(struct dpns_priv *priv, struct net_device *bridge,
+		     const u8 *addr, u16 vid, u32 *ports, bool *tagged);
 void dpns_br_upper_event(struct dpns_priv *priv, struct net_device *bridge);
 void dpns_br_netdev_event(struct dpns_priv *priv, struct net_device *dev,
 			  unsigned long event, void *ptr);
+int dpns_mr_init(struct dpns_priv *priv);
+void dpns_mr_exit(struct dpns_priv *priv);
+void dpns_mr_update(struct dpns_priv *priv);
+void dpns_mr_reset(struct dpns_priv *priv);
+void dpns_mr_show(struct dpns_priv *priv, struct seq_file *s);
 void dpns_debugfs_init(struct dpns_priv *priv);
 void dpns_debugfs_exit(struct dpns_priv *priv);
 

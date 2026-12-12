@@ -125,6 +125,12 @@ struct dpns_mac {
 	bool fdb;
 	/* users besides the FDB */
 	unsigned int refs;
+	/*
+	 * a multicast address: the ports the bridge forwards it to, and the
+	 * routes with groups of the address, which take precedence
+	 */
+	u32 mdb_ports;
+	unsigned int mroutes;
 	u16 index;
 	/* slot in the L2 hash tables, see dpns_l2_hash_slot() */
 	u16 slot;
@@ -147,6 +153,8 @@ struct dpns_vlan {
 	unsigned int refs[DPNS_VLAN_PORTS];
 	/* ports that send the VLAN untagged (bridge VLANs) */
 	u32 untagged;
+	/* multicast routes from the VLAN to each port */
+	unsigned int mc_refs[DPNS_VLAN_PORTS];
 };
 
 struct dpns_l2 {
@@ -177,6 +185,8 @@ void dpns_mac_fdb_clear(struct dpns_priv *priv, int index);
 bool dpns_mac_hit(struct dpns_priv *priv, int index);
 int dpns_mac_mdb_set(struct dpns_priv *priv, const u8 *addr, u16 vid,
 		     u32 ports);
+int dpns_mac_mroute_get(struct dpns_priv *priv, const u8 *addr);
+void dpns_mac_mroute_put(struct dpns_priv *priv, const u8 *addr);
 int dpns_intf_get(struct dpns_priv *priv, const u8 *smac, u16 vid,
 		  int pppoe_sid, u16 ppp_proto);
 void dpns_intf_put(struct dpns_priv *priv, int index);
@@ -184,6 +194,7 @@ int dpns_vlan_get(struct dpns_priv *priv, u16 vid, unsigned int port);
 void dpns_vlan_put(struct dpns_priv *priv, u16 vid, unsigned int port);
 int dpns_vlan_untagged(struct dpns_priv *priv, u16 vid, unsigned int port,
 		       bool untagged);
+int dpns_vlan_mc_ports(struct dpns_priv *priv, u16 vid, u32 add, u32 del);
 int dpns_qinq_get(struct dpns_priv *priv, unsigned int port, u16 svid,
 		  u16 cvid);
 void dpns_qinq_put(struct dpns_priv *priv, unsigned int port);
