@@ -41,6 +41,33 @@ int dpns_table_write(struct dpns_priv *priv, u8 table, u16 index,
 		     const u32 *data, unsigned int words);
 
 /*
+ * The TCAM: 5 blocks with 16 lines of 8 slices. A slice has a key and a mask
+ * (set bits are not compared) of 9 bytes, a line has a mode: the width of its
+ * keys and the table they belong to, 0 for none.
+ */
+#define DPNS_TCAM_LINES			16
+#define DPNS_TCAM_SLICES		8
+#define DPNS_TCAM_SLICE_BYTES		9
+#define DPNS_TCAM_SLICE_WORDS		3
+/* request ids of slice @s and of the line modes of block @blk */
+#define DPNS_TCAM_SLICE_ID(blk, s)	((blk) * 9 + (s))
+#define DPNS_TCAM_MODE_ID(blk)		((blk) * 9 + 8)
+/* addresses of the key and of the mask of a line */
+#define DPNS_TCAM_KEY(line)		(2 * (line))
+#define DPNS_TCAM_MASK(line)		(2 * (line) + 1)
+
+int dpns_tcam_read(struct dpns_priv *priv, unsigned int id, unsigned int addr,
+		   u32 *data, unsigned int words);
+int dpns_tcam_write(struct dpns_priv *priv, unsigned int id, unsigned int addr,
+		    const u32 *data, unsigned int words);
+int dpns_tcam_slices_read(struct dpns_priv *priv, unsigned int blk,
+			  unsigned int slice, unsigned int num,
+			  unsigned int addr, u32 *data);
+int dpns_tcam_slices_write(struct dpns_priv *priv, unsigned int blk,
+			   unsigned int slice, unsigned int num,
+			   unsigned int addr, const u32 *data);
+
+/*
  * Table entries are densely packed little-endian bit streams; fields may
  * cross 32-bit word boundaries.
  */

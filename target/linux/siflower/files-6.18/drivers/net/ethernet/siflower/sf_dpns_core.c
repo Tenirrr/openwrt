@@ -97,6 +97,9 @@ static int dpns_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	priv->dev = dev;
 	spin_lock_init(&priv->table_lock);
+	ret = devm_mutex_init(dev, &priv->tcam_lock);
+	if (ret)
+		return ret;
 	ret = devm_mutex_init(dev, &priv->mib_lock);
 	if (ret)
 		return ret;

@@ -70,6 +70,15 @@
 #define   SE_TCAM_IACL			3
 #define   SE_TCAM_EACL			4
 
+/* TCAM access window */
+#define SE_TCAM_OPT			0x19003c
+#define  SE_TCAM_OPT_BUSY		BIT(31)
+#define  SE_TCAM_OPT_WR			BIT(24)
+#define  SE_TCAM_OPT_ID			GENMASK(22, 16)
+#define  SE_TCAM_OPT_ADDR		GENMASK(4, 0)
+#define SE_TCAM_WDATA(i)		(0x190040 + 4 * (i))
+#define SE_TCAM_RDATA(i)		(0x190080 + 4 * (i))
+
 /* NPU pipeline stages */
 #define NPU_IVLAN_VID_MPP_CFG		0x008000
 #define  IVLAN_VID_PORT_BASED_EN	BIT(18)

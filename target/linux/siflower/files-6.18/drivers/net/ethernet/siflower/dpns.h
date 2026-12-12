@@ -89,6 +89,8 @@ struct dpns_priv {
 
 	/* serializes the search engine table access window */
 	spinlock_t table_lock;
+	/* serializes the TCAM access window */
+	struct mutex tcam_lock;
 
 	/* counters accumulated from the clear-on-read MIB registers */
 	struct mutex mib_lock;

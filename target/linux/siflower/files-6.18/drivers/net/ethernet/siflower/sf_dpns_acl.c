@@ -16,7 +16,6 @@
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/etherdevice.h>
-#include <linux/iopoll.h>
 #include <linux/list.h>
 #include <linux/math64.h>
 #include <linux/netdevice.h>
@@ -30,28 +29,13 @@
 #include "sf_dpns_se.h"
 #include "sf_dpns_table.h"
 
-/* TCAM access window */
-#define SE_TCAM_OPT			0x19003c
-#define  SE_TCAM_OPT_BUSY		BIT(31)
-#define  SE_TCAM_OPT_WR			BIT(24)
-#define  SE_TCAM_OPT_ID			GENMASK(22, 16)
-#define  SE_TCAM_OPT_ADDR		GENMASK(4, 0)
-#define SE_TCAM_WDATA(i)		(0x190040 + 4 * (i))
-#define SE_TCAM_RDATA(i)		(0x190080 + 4 * (i))
 /* period of the ACL rate limiters, in NPU clock cycles minus one */
 #define SE_TCAM_SPL_TIMER		0x190010
 #define SE_TCAM_CONFIG3			0x190014
 #define  SE_TCAM_SPL_ZERO_LIMIT		BIT(0)
-#define DPNS_TCAM_TIMEOUT_US		1000
 
-/* a block has 9 request ids: 8 key slices of 9 bytes and the line mode */
 #define TCAM_IACL			3
 #define TCAM_EACL			4
-#define TCAM_SLICE_ID(blk, s)		((blk) * 9 + (s))
-#define TCAM_MODE_ID(blk)		((blk) * 9 + 8)
-#define TCAM_SLICES			8
-#define TCAM_SLICE_BYTES		9
-#define TCAM_LINES			16
 /* key mode 3 of table 1: the 576-bit key of ACL mode 7 */
 #define TCAM_KMD_ACL_MODE7		(3 << 2 | 1)
 /*
@@ -145,7 +129,7 @@ struct dpns_acl_table {
 	struct list_head rules;		/* in priority order */
 	unsigned int count;
 	unsigned int synced;		/* rules in the TCAM */
-	struct dpns_acl_line line[TCAM_LINES];
+	struct dpns_acl_line line[DPNS_TCAM_LINES];
 };
 
 struct dpns_acl {
@@ -164,46 +148,11 @@ struct dpns_acl_block {
 	bool egress;
 };
 
-static int dpns_tcam_op(struct dpns_priv *priv, u32 op)
-{
-	u32 val;
-
-	dpns_w32(priv, SE_TCAM_OPT, op);
-	return readl_poll_timeout(priv->ioaddr + SE_TCAM_OPT, val,
-				  !(val & SE_TCAM_OPT_BUSY), 1,
-				  DPNS_TCAM_TIMEOUT_US);
-}
-
-/* write the 9-byte slices of @data at @addr of block @blk */
-static int dpns_tcam_write(struct dpns_priv *priv, unsigned int blk,
-			   unsigned int addr, const u32 *data)
-{
-	const u8 *p = (const u8 *)data;
-	unsigned int s;
-	int ret;
-
-	for (s = 0; s < TCAM_SLICES; s++, p += TCAM_SLICE_BYTES) {
-		dpns_w32(priv, SE_TCAM_WDATA(0), get_unaligned_le32(p));
-		dpns_w32(priv, SE_TCAM_WDATA(1), get_unaligned_le32(p + 4));
-		dpns_w32(priv, SE_TCAM_WDATA(2), p[8]);
-		ret = dpns_tcam_op(priv, SE_TCAM_OPT_WR |
-				   FIELD_PREP(SE_TCAM_OPT_ID, TCAM_SLICE_ID(blk, s)) |
-				   FIELD_PREP(SE_TCAM_OPT_ADDR, addr));
-		if (ret)
-			return ret;
-	}
-
-	return 0;
-}
-
 /* set rate limiter @index to @packets per period */
 static int dpns_tcam_spl_write(struct dpns_priv *priv, unsigned int index,
 			       u32 packets)
 {
-	dpns_w32(priv, SE_TCAM_WDATA(0), packets);
-	return dpns_tcam_op(priv, SE_TCAM_OPT_WR |
-			    FIELD_PREP(SE_TCAM_OPT_ID, TCAM_SPL_ID) |
-			    FIELD_PREP(SE_TCAM_OPT_ADDR, index));
+	return dpns_tcam_write(priv, TCAM_SPL_ID, index, &packets, 1);
 }
 
 /* a rate limiter for @rule, with the lock held */
@@ -245,10 +194,7 @@ static void dpns_acl_spl_put(struct dpns_acl *acl, struct dpns_acl_rule *rule)
 static int dpns_acl_line_mode(struct dpns_priv *priv, unsigned int block,
 			      unsigned int line, u32 mode)
 {
-	dpns_w32(priv, SE_TCAM_WDATA(0), mode);
-	return dpns_tcam_op(priv, SE_TCAM_OPT_WR |
-			    FIELD_PREP(SE_TCAM_OPT_ID, TCAM_MODE_ID(block)) |
-			    FIELD_PREP(SE_TCAM_OPT_ADDR, line));
+	return dpns_tcam_write(priv, DPNS_TCAM_MODE_ID(block), line, &mode, 1);
 }
 
 /* make line @index of @t hold @rule, or nothing; invalid while it changes */
@@ -271,10 +217,13 @@ static int dpns_acl_line_write(struct dpns_acl *acl, struct dpns_acl_table *t,
 		return ret;
 	line->valid = false;
 	if (rule) {
-		ret = dpns_tcam_write(priv, t->block, 2 * index, rule->key);
+		ret = dpns_tcam_slices_write(priv, t->block, 0, DPNS_TCAM_SLICES,
+					     DPNS_TCAM_KEY(index), rule->key);
 		if (!ret)
-			ret = dpns_tcam_write(priv, t->block, 2 * index + 1,
-					      rule->mask);
+			ret = dpns_tcam_slices_write(priv, t->block, 0,
+						     DPNS_TCAM_SLICES,
+						     DPNS_TCAM_MASK(index),
+						     rule->mask);
 		if (!ret)
 			ret = dpns_acl_line_mode(priv, t->block, index,
 						 TCAM_KMD_ACL_MODE7);
@@ -299,7 +248,7 @@ static int dpns_acl_line_write(struct dpns_acl *acl, struct dpns_acl_table *t,
  */
 static int dpns_acl_sync(struct dpns_acl *acl, struct dpns_acl_table *t)
 {
-	const struct dpns_acl_rule *rules[TCAM_LINES] = {};
+	const struct dpns_acl_rule *rules[DPNS_TCAM_LINES] = {};
 	bool added = t->count > t->synced;
 	struct dpns_acl_rule *rule;
 	unsigned int n = 0, i;
@@ -308,8 +257,8 @@ static int dpns_acl_sync(struct dpns_acl *acl, struct dpns_acl_table *t)
 	list_for_each_entry(rule, &t->rules, node)
 		rules[n++] = rule;
 
-	for (i = 0; i < TCAM_LINES; i++) {
-		unsigned int line = added ? TCAM_LINES - 1 - i : i;
+	for (i = 0; i < DPNS_TCAM_LINES; i++) {
+		unsigned int line = added ? DPNS_TCAM_LINES - 1 - i : i;
 
 		ret = dpns_acl_line_write(acl, t, line, rules[line]);
 		if (ret)
@@ -590,7 +539,7 @@ static int dpns_acl_replace(struct dpns_acl_block *ab,
 		ret = -EEXIST;
 		goto err_unlock;
 	}
-	if (t->count == TCAM_LINES) {
+	if (t->count == DPNS_TCAM_LINES) {
 		NL_SET_ERR_MSG_MOD(extack, "ACL table full");
 		ret = -ENOSPC;
 		goto err_unlock;
@@ -776,27 +725,6 @@ static void dpns_acl_hw_init(struct dpns_priv *priv)
 		 clk_get_rate(priv->clk) / TCAM_SPL_PER_SEC - 1);
 }
 
-/* read the 9-byte slices at @addr of block @blk */
-static int dpns_tcam_read(struct dpns_priv *priv, unsigned int blk,
-			  unsigned int addr, u32 *data)
-{
-	u8 *p = (u8 *)data;
-	unsigned int s;
-	int ret;
-
-	for (s = 0; s < TCAM_SLICES; s++, p += TCAM_SLICE_BYTES) {
-		ret = dpns_tcam_op(priv, FIELD_PREP(SE_TCAM_OPT_ID, TCAM_SLICE_ID(blk, s)) |
-				   FIELD_PREP(SE_TCAM_OPT_ADDR, addr));
-		if (ret)
-			return ret;
-		put_unaligned_le32(dpns_r32(priv, SE_TCAM_RDATA(0)), p);
-		put_unaligned_le32(dpns_r32(priv, SE_TCAM_RDATA(1)), p + 4);
-		p[8] = dpns_r32(priv, SE_TCAM_RDATA(2));
-	}
-
-	return 0;
-}
-
 /* debugfs: the valid lines of both TCAM blocks, as the hardware has them */
 void dpns_acl_show(struct dpns_priv *priv, struct seq_file *s)
 {
@@ -809,16 +737,18 @@ void dpns_acl_show(struct dpns_priv *priv, struct seq_file *s)
 
 	mutex_lock(&acl->lock);
 	for (t = 0; t < ARRAY_SIZE(acl->table); t++) {
-		for (line = 0; line < TCAM_LINES; line++) {
-			if (dpns_tcam_op(priv, FIELD_PREP(SE_TCAM_OPT_ID,
-							  TCAM_MODE_ID(acl->table[t].block)) |
-					 FIELD_PREP(SE_TCAM_OPT_ADDR, line)))
+		for (line = 0; line < DPNS_TCAM_LINES; line++) {
+			if (dpns_tcam_read(priv, DPNS_TCAM_MODE_ID(acl->table[t].block),
+					   line, &mode, 1))
 				goto out;
-			mode = dpns_r32(priv, SE_TCAM_RDATA(0));
 			if (!mode)
 				continue;
-			if (dpns_tcam_read(priv, acl->table[t].block, 2 * line, key) ||
-			    dpns_tcam_read(priv, acl->table[t].block, 2 * line + 1, mask))
+			if (dpns_tcam_slices_read(priv, acl->table[t].block, 0,
+						  DPNS_TCAM_SLICES,
+						  DPNS_TCAM_KEY(line), key) ||
+			    dpns_tcam_slices_read(priv, acl->table[t].block, 0,
+						  DPNS_TCAM_SLICES,
+						  DPNS_TCAM_MASK(line), mask))
 				goto out;
 			seq_printf(s, "%s line %u mode %#x\n key ", t ? "eacl" : "iacl",
 				   line, mode);
