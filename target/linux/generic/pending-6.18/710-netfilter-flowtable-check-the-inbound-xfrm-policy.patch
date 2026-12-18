@@ -1,0 +1,57 @@
+From d6fafaac81768071e9d596b49720d4ed1ff3173c Mon Sep 17 00:00:00 2001
+From: Mateusz Trzesiński <matjss3346@gmail.com>
+Date: Fri, 18 Dec 2026 22:30:00 +0100
+Subject: [PATCH] netfilter: flowtable: check the inbound xfrm policy
+
+ip_forward() and ip6_forward() drop packets that should have arrived
+through IPsec according to the inbound xfrm policies, but did not. The
+flowtable does not check this, so it still forwards plaintext packets
+that match a flow.
+
+Check the policy before the flowtable takes a packet. If it fails, pass
+the packet on to the normal path, which drops it, or accepts it if
+disable_policy is set on the interface. Do it before the flow is
+refreshed, so that these packets do not keep it alive. Decrypted packets
+have a secpath and pass. Without xfrm policies this costs no lookup.
+
+Fixes: 97add9f0d66d ("netfilter: flow table support for IPv4")
+Fixes: 0995210753a2 ("netfilter: flow table support for IPv6")
+Signed-off-by: Mateusz Trzesiński <matjss3346@gmail.com>
+---
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -13,6 +13,7 @@
+ #include <net/ipv6.h>
+ #include <net/ip6_route.h>
+ #include <net/neighbour.h>
++#include <net/xfrm.h>
+ #include <net/netfilter/nf_flow_table.h>
+ #include <net/netfilter/nf_conntrack_acct.h>
+ /* For layer 4 checksum field offset. */
+@@ -394,6 +395,13 @@ static int nf_flow_offload_forward(struc
+ 		return 0;
+ 	}
+ 
++	/* Leave it to ip_forward() to drop the packet, which also knows about
++	 * disable_policy. The policy check looks at IPCB.
++	 */
++	memset(IPCB(skb), 0, sizeof(struct inet_skb_parm));
++	if (!xfrm4_policy_check(NULL, XFRM_POLICY_FWD, skb))
++		return 0;
++
+ 	if (skb_try_make_writable(skb, thoff + ctx->hdrsize))
+ 		return -1;
+ 
+@@ -690,6 +698,12 @@ static int nf_flow_offload_ipv6_forward(
+ 		return 0;
+ 	}
+ 
++	/* Leave it to ip6_forward() to drop the packet, which also knows about
++	 * disable_policy.
++	 */
++	if (!xfrm6_policy_check(NULL, XFRM_POLICY_FWD, skb))
++		return 0;
++
+ 	if (skb_try_make_writable(skb, thoff + ctx->hdrsize))
+ 		return -1;
+ 
