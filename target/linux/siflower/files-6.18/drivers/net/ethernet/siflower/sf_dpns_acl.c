@@ -10,14 +10,16 @@
  * priority order and the lines that change are rewritten in place.
  *
  * Filters on the clsact ingress of an Ethernet port go to the IACL, filters
- * on its egress to the EACL; both match that port. Drop and accept are
- * offloaded.
+ * on its egress to the EACL; both match that port. The IACL can also match
+ * words of the packet itself, used for the EtherType, VLAN tag and DSCP.
  */
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/etherdevice.h>
 #include <linux/list.h>
 #include <linux/math64.h>
+#include <linux/if_vlan.h>
+#include <linux/ip.h>
 #include <linux/netdevice.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
@@ -67,6 +69,16 @@
 #define NPU_EACL_MPP_CFG2		0x030008
 #define  EACL_OVPORTS			GENMASK(26, 0)
 #define DPNS_ACL_MODE7			7
+/*
+ * Eight 16-bit words that the ingress ACL takes from the first 128 bytes of
+ * the packet as it came in. The offsets are in bits, counted from the end.
+ */
+#define NPU_PKT_OFFSET_CFG(n)		(0x080044 + 4 * (n))
+#define  PKT_WORDS_EN			BIT(31)		/* in the first one */
+#define  PKT_WORD0			GENMASK(9, 0)
+#define  PKT_WORD1			GENMASK(19, 10)
+#define  PKT_WORD2			GENMASK(29, 20)
+#define PKT_WORD_OFS(byte)		(1023 - 8 * (byte))
 
 /* rule (ACL mode 7): bit offset and width of each field */
 #define ACL_WORDS			18
@@ -91,8 +103,19 @@
 #define ACL_DPORT_LEN			16
 #define ACL_PROTO_OFS			425
 #define ACL_PROTO_LEN			8
-#define ACL_OVID_OFS			436
-#define ACL_OVID_LEN			12
+#define ACL_TOS_PREC_OFS		433	/* upper 3 bits of the TOS */
+#define ACL_TOS_PREC_LEN		3
+/* words of the packet, see NPU_PKT_OFFSET_CFG; zero in the egress ACL */
+#define ACL_WORD_OFS(n)			(448 + 16 * (n))
+#define ACL_WORD_LEN			16
+
+/* the words in use: EtherType and the start of what follows it, two times */
+enum {
+	ACL_WORD_PROTO,
+	ACL_WORD_HDR,			/* IP header or VLAN tag */
+	ACL_WORD_VLAN_PROTO,
+	ACL_WORD_VLAN_HDR,
+};
 
 /* policy */
 #define ACL_ACT_PASS			0
@@ -298,19 +321,50 @@ static bool dpns_acl_ip6_prefix(const struct in6_addr *val,
 	       get_unaligned_be64(&mask->s6_addr[0]);
 }
 
+static void dpns_acl_match_word(struct dpns_acl_rule *rule, unsigned int word,
+				u16 val, u16 mask)
+{
+	dpns_acl_match(rule, ACL_WORD_OFS(word), ACL_WORD_LEN, val, mask);
+}
+
+static int dpns_acl_match_tos(struct dpns_acl_rule *rule, bool egress,
+			      bool vlan, u16 n_proto, u8 tos, u8 mask,
+			      struct netlink_ext_ack *extack)
+{
+	bool v6 = n_proto == ETH_P_IPV6;
+
+	/* the parser of the NPU only provides the IP precedence */
+	if (!(mask & ~IPTOS_PREC_MASK)) {
+		dpns_acl_match(rule, ACL_TOS_PREC_OFS, ACL_TOS_PREC_LEN,
+			       tos >> 5, mask >> 5);
+		return 0;
+	}
+	if (egress) {
+		NL_SET_ERR_MSG_MOD(extack, "Egress: only the upper 3 bits of the TOS");
+		return -EOPNOTSUPP;
+	}
+
+	/* the TOS is in the second byte, the traffic class begins 4 bits earlier */
+	dpns_acl_match_word(rule, vlan ? ACL_WORD_VLAN_HDR : ACL_WORD_HDR,
+			    v6 ? tos << 4 : tos, v6 ? mask << 4 : mask);
+	return 0;
+}
+
 static int dpns_acl_parse_match(struct flow_cls_offload *f,
-				struct dpns_acl_rule *rule,
+				struct dpns_acl_rule *rule, bool egress,
 				struct netlink_ext_ack *extack)
 {
 	struct flow_rule *fr = flow_cls_offload_flow_rule(f);
 	struct flow_dissector *d = fr->match.dissector;
-	bool v6_prefix = false;
+	bool v6_prefix = false, vlan = false;
 	u16 n_proto = 0, addr_type = 0;
+	int ret;
 
 	if (d->used_keys & ~(BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) |
 			     BIT_ULL(FLOW_DISSECTOR_KEY_BASIC) |
 			     BIT_ULL(FLOW_DISSECTOR_KEY_ETH_ADDRS) |
 			     BIT_ULL(FLOW_DISSECTOR_KEY_VLAN) |
+			     BIT_ULL(FLOW_DISSECTOR_KEY_IP) |
 			     BIT_ULL(FLOW_DISSECTOR_KEY_IPV4_ADDRS) |
 			     BIT_ULL(FLOW_DISSECTOR_KEY_IPV6_ADDRS) |
 			     BIT_ULL(FLOW_DISSECTOR_KEY_PORTS))) {
@@ -347,7 +401,8 @@ static int dpns_acl_parse_match(struct flow_cls_offload *f,
 		 * Lines match IPv4 and IPv6 packets alike. The upper 64 bits of
 		 * the address fields of IPv4 packets are zero, which no IPv6
 		 * address in use has: IPv4 rules require them to be zero, IPv6
-		 * rules need an address prefix (checked below).
+		 * rules need an address prefix (checked below). Ingress rules
+		 * also match the EtherType.
 		 */
 		if (n_proto == ETH_P_IP) {
 			dpns_acl_match(rule, ACL_SIP_OFS + 64, 64, 0, ~0ULL);
@@ -374,12 +429,40 @@ static int dpns_acl_parse_match(struct flow_cls_offload *f,
 		struct flow_match_vlan m;
 
 		flow_rule_match_vlan(fr, &m);
-		if (m.mask->vlan_priority || m.mask->vlan_tpid) {
-			NL_SET_ERR_MSG_MOD(extack, "Only the VLAN id can be matched");
+		if (ntohs(m.mask->vlan_tpid) != 0xffff ||
+		    m.key->vlan_tpid != htons(ETH_P_8021Q)) {
+			NL_SET_ERR_MSG_MOD(extack, "Only 802.1Q tags");
 			return -EOPNOTSUPP;
 		}
-		dpns_acl_match(rule, ACL_OVID_OFS, ACL_OVID_LEN,
-			       m.key->vlan_id, m.mask->vlan_id);
+		if (egress) {
+			NL_SET_ERR_MSG_MOD(extack, "Egress: no VLAN rules");
+			return -EOPNOTSUPP;
+		}
+		dpns_acl_match_word(rule, ACL_WORD_PROTO, ETH_P_8021Q, 0xffff);
+		dpns_acl_match_word(rule, ACL_WORD_HDR,
+				    m.key->vlan_priority << VLAN_PRIO_SHIFT |
+				    m.key->vlan_id,
+				    m.mask->vlan_priority << VLAN_PRIO_SHIFT |
+				    m.mask->vlan_id);
+		vlan = true;
+	}
+
+	if (n_proto && !egress)
+		dpns_acl_match_word(rule, vlan ? ACL_WORD_VLAN_PROTO :
+				    ACL_WORD_PROTO, n_proto, 0xffff);
+
+	if (flow_rule_match_key(fr, FLOW_DISSECTOR_KEY_IP)) {
+		struct flow_match_ip m;
+
+		flow_rule_match_ip(fr, &m);
+		if (m.mask->ttl) {
+			NL_SET_ERR_MSG_MOD(extack, "TTL not supported");
+			return -EOPNOTSUPP;
+		}
+		ret = dpns_acl_match_tos(rule, egress, vlan, n_proto,
+					 m.key->tos, m.mask->tos, extack);
+		if (ret)
+			return ret;
 	}
 
 	if (addr_type == FLOW_DISSECTOR_KEY_IPV4_ADDRS &&
@@ -411,8 +494,8 @@ static int dpns_acl_parse_match(struct flow_cls_offload *f,
 		v6_prefix = dpns_acl_ip6_prefix(&m.key->src, &m.mask->src) ||
 			    dpns_acl_ip6_prefix(&m.key->dst, &m.mask->dst);
 	}
-	if (n_proto == ETH_P_IPV6 && !v6_prefix) {
-		NL_SET_ERR_MSG_MOD(extack, "IPv6 rules need an address prefix");
+	if (n_proto == ETH_P_IPV6 && !v6_prefix && egress) {
+		NL_SET_ERR_MSG_MOD(extack, "Egress IPv6 rules need an address prefix");
 		return -EOPNOTSUPP;
 	}
 
@@ -528,7 +611,7 @@ static int dpns_acl_replace(struct dpns_acl_block *ab,
 	else
 		dpns_acl_match(rule, ACL_IVPORT_OFS, ACL_IVPORT_LEN, ab->port, ~0ULL);
 
-	ret = dpns_acl_parse_match(f, rule, extack);
+	ret = dpns_acl_parse_match(f, rule, ab->egress, extack);
 	if (!ret)
 		ret = dpns_acl_parse_action(f, rule, extack);
 	if (ret)
@@ -720,6 +803,14 @@ static void dpns_acl_hw_init(struct dpns_priv *priv)
 		 FIELD_PREP(EACL_V4_MODE, DPNS_ACL_MODE7));
 	dpns_w32(priv, NPU_EACL_MPP_CFG1, EACL_SPL_DROP_EN | EACL_IVPORTS);
 	dpns_w32(priv, NPU_EACL_MPP_CFG2, EACL_OVPORTS);
+	/* the words of enum ACL_WORD_*, two bytes each */
+	dpns_w32(priv, NPU_PKT_OFFSET_CFG(0), PKT_WORDS_EN |
+		 FIELD_PREP(PKT_WORD0, PKT_WORD_OFS(12)) |
+		 FIELD_PREP(PKT_WORD1, PKT_WORD_OFS(14)) |
+		 FIELD_PREP(PKT_WORD2, PKT_WORD_OFS(16)));
+	dpns_w32(priv, NPU_PKT_OFFSET_CFG(1),
+		 FIELD_PREP(PKT_WORD0, PKT_WORD_OFS(18)));
+	dpns_w32(priv, NPU_PKT_OFFSET_CFG(2), 0);
 	dpns_rmw(priv, SE_TCAM_CONFIG3, 0, SE_TCAM_SPL_ZERO_LIMIT);
 	dpns_w32(priv, SE_TCAM_SPL_TIMER,
 		 clk_get_rate(priv->clk) / TCAM_SPL_PER_SEC - 1);
