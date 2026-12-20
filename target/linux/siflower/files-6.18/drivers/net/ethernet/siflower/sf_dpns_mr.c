@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Siflower SF21 DPNS IPv4 multicast routing offload.
+ * Siflower SF21 DPNS multicast routing offload, IPv4 and IPv6.
  *
  * The multicast routes (MFC entries) that a routing daemon such as igmpproxy
  * or smcroute sets up become rules of the L3 multicast TCAM block, so that
@@ -10,6 +10,7 @@
  *   ports to send to, and the interface table entry with the source MAC
  *   address and the VLAN of the routed packets. The NPU decrements the TTL;
  *   it hands packets with TTL 1, and those that match no rule, to the host.
+ *   A TCAM line holds four IPv4 rules or one IPv6 rule.
  * - Packets get to the L3 stage through a MAC table entry of the group
  *   address with the host port, like packets to the addresses of the router.
  *   The L2 isolation of the ingress port stays closed this way. The bridge
@@ -41,30 +42,40 @@
 #include <linux/inetdevice.h>
 #include <linux/list.h>
 #include <linux/mroute.h>
+#include <linux/mroute6.h>
 #include <linux/netdevice.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter_ipv4.h>
+#include <linux/netfilter_ipv6.h>
 #include <linux/rcupdate.h>
 #include <linux/rtnetlink.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/unaligned.h>
 #include <linux/workqueue.h>
+#include <net/addrconf.h>
 #include <net/fib_notifier.h>
 #include <net/ip.h>
+#include <net/ip6_fib.h>
+#include <net/ipv6.h>
 
 #include "dpns.h"
 #include "sf_dpns_l2.h"
 #include "sf_dpns_table.h"
 
-/* the TCAM block: keys of two slices, in table 2 */
+/*
+ * The TCAM block. IPv4 keys have two slices and are in table 2, IPv6 keys have
+ * a whole line and are in table 3.
+ */
 #define TCAM_L3MC			2
 #define TCAM_L3MC_MODE			(1 << 2 | 2)
+#define TCAM_L3MC_MODE6			(3 << 2 | 3)
 #define DPNS_MR_SLICES			2
 #define DPNS_MR_PER_LINE		(DPNS_TCAM_SLICES / DPNS_MR_SLICES)
 #define DPNS_MR_RULES			(DPNS_TCAM_LINES * DPNS_MR_PER_LINE)
 
 /* rule: the action is a part of the key that is not compared */
-#define DPNS_MR_WORDS			5
+#define DPNS_MR_WORDS			18
 #define MR_INTF_OFS			0
 #define MR_INTF_LEN			6
 #define MR_PORTS_OFS			6
@@ -79,6 +90,12 @@
 #define MR_SIP_LEN			32
 #define MR_OVID_OFS			132
 #define MR_OVID_LEN			12
+#define MR6_ACTION_LEN			308
+/* low, then high 64 bits */
+#define MR6_DIP_OFS			308
+#define MR6_SIP_OFS			436
+#define MR6_OVID_OFS			564
+#define MR6_OVID_LEN			12
 
 /* how often to look for receivers on the router */
 #define DPNS_MR_POLL			(5 * HZ)
@@ -96,8 +113,9 @@ struct dpns_mroute {
 	struct list_head node;
 	struct rcu_head rcu;
 	struct mr_mfc *mfc;
-	__be32 origin;
-	__be32 group;
+	bool v6;
+	union nf_inet_addr origin;
+	union nf_inet_addr group;
 	/* the input interface (VIF) */
 	unsigned short parent;
 	/* the output interface the firewall let a packet pass to, 0 for none */
@@ -123,13 +141,13 @@ struct dpns_mr {
 	struct {
 		struct net_device *dev;
 		netdevice_tracker tracker;
-	} vif[MAXVIFS];
+	} vif[2][MAXVIFS];		/* IPv4, IPv6 */
 	/* RCU for readers */
 	struct list_head routes;
 	DECLARE_BITMAP(used, DPNS_MR_RULES);
 	/* offloaded routes from each port */
 	unsigned int in_refs[DPNS_PHYS_PORTS];
-	struct nf_hook_ops hook_ops;
+	struct nf_hook_ops hook_ops[2];
 	bool hook;
 };
 
@@ -142,15 +160,18 @@ struct dpns_mr_work {
 	struct net_device *dev;
 	netdevice_tracker tracker;
 	unsigned short vif;
+	bool v6;
 };
 
 static void dpns_mr_group_mac(const struct dpns_mroute *r, u8 *addr)
 {
-	ip_eth_mc_map(r->group, addr);
+	if (r->v6)
+		ipv6_eth_mc_map(&r->group.in6, addr);
+	else
+		ip_eth_mc_map(r->group.ip, addr);
 }
 
-/* is there a receiver on the router, besides the routing daemon? */
-static bool dpns_mr_local_receiver(struct net_device *dev, __be32 group)
+static bool dpns_mr_local_receiver4(struct net_device *dev, __be32 group)
 {
 	struct in_device *in_dev = __in_dev_get_rtnl(dev);
 	struct ip_mc_list *im;
@@ -165,6 +186,35 @@ static bool dpns_mr_local_receiver(struct net_device *dev, __be32 group)
 	return false;
 }
 
+static bool dpns_mr_local_receiver6(struct net_device *dev,
+				    const struct in6_addr *group)
+{
+	struct inet6_dev *in6_dev;
+	struct ifmcaddr6 *mc;
+	bool ret = false;
+
+	rcu_read_lock();
+	in6_dev = __in6_dev_get(dev);
+	for (mc = in6_dev ? rcu_dereference(in6_dev->mc_list) : NULL; mc;
+	     mc = rcu_dereference(mc->next)) {
+		if (ipv6_addr_equal(&mc->mca_addr, group)) {
+			ret = READ_ONCE(mc->mca_users) > 1;
+			break;
+		}
+	}
+	rcu_read_unlock();
+
+	return ret;
+}
+
+/* is there a receiver on the router, besides the routing daemon? */
+static bool dpns_mr_local_receiver(struct net_device *dev,
+				   const struct dpns_mroute *r)
+{
+	return r->v6 ? dpns_mr_local_receiver6(dev, &r->group.in6) :
+		       dpns_mr_local_receiver4(dev, r->group.ip);
+}
+
 /* the input side of route @r: an Ethernet port, or a VLAN on one */
 static struct net_device *dpns_mr_path_in(struct dpns_mr *mr,
 					  const struct dpns_mroute *r,
@@ -174,7 +224,7 @@ static struct net_device *dpns_mr_path_in(struct dpns_mr *mr,
 	struct net_device *in, *dev;
 	int port;
 
-	in = vif < MAXVIFS ? mr->vif[vif].dev : NULL;
+	in = vif < MAXVIFS ? mr->vif[r->v6][vif].dev : NULL;
 	if (!in || netif_is_bridge_port(in))
 		return NULL;
 
@@ -205,12 +255,12 @@ static struct net_device *dpns_mr_out_dev(struct dpns_mr *mr,
 	for (i = mfc->mfc_un.res.minvif; i < mfc->mfc_un.res.maxvif; i++) {
 		u8 ttl = mfc->mfc_un.res.ttls[i];
 
-		if (ttl == 255 || !mr->vif[i].dev)
+		if (ttl == 255 || !mr->vif[r->v6][i].dev)
 			continue;
 		/* the NPU forwards packets with any TTL above 1 */
 		if (out || ttl > 1)
 			return NULL;
-		out = mr->vif[i].dev;
+		out = mr->vif[r->v6][i].dev;
 	}
 
 	return out;
@@ -280,7 +330,7 @@ static int dpns_mr_resolve(struct dpns_mr *mr, const struct dpns_mroute *r,
 	if (!(in->flags & IFF_UP) || !(out->flags & IFF_UP) ||
 	    out->mtu < in->mtu)
 		return -EOPNOTSUPP;
-	if (dpns_mr_local_receiver(in, r->group))
+	if (dpns_mr_local_receiver(in, r))
 		return -EOPNOTSUPP;
 	ret = dpns_mr_path_out(mr, r, out, path);
 	if (ret)
@@ -289,36 +339,62 @@ static int dpns_mr_resolve(struct dpns_mr *mr, const struct dpns_mroute *r,
 	return READ_ONCE(r->accepted) == out->ifindex ? 0 : -EAGAIN;
 }
 
-/* write rule @index, or clear it with @r NULL */
+/* the rule number of an IPv6 route is the first one of its line */
+static unsigned int dpns_mr_rule_size(const struct dpns_mroute *r)
+{
+	return r->v6 ? DPNS_MR_PER_LINE : 1;
+}
+
+static void dpns_mr_set_ip6(u32 *key, unsigned int ofs,
+			    const struct in6_addr *addr)
+{
+	dpns_field_set(key, ofs, 64, get_unaligned_be64(&addr->s6_addr[8]));
+	dpns_field_set(key, ofs + 64, 64, get_unaligned_be64(&addr->s6_addr[0]));
+}
+
+/* write rule @index of route @r, or clear it */
 static int dpns_mr_rule_write(struct dpns_mr *mr, unsigned int index,
-			      const struct dpns_mroute *r)
+			      const struct dpns_mroute *r, bool clear)
 {
 	unsigned int slice = index % DPNS_MR_PER_LINE * DPNS_MR_SLICES;
-	unsigned int line = index / DPNS_MR_PER_LINE;
+	unsigned int slices = dpns_mr_rule_size(r) * DPNS_MR_SLICES;
+	unsigned int line = index / DPNS_MR_PER_LINE, i;
 	u32 key[DPNS_MR_WORDS] = {}, mask[DPNS_MR_WORDS] = {};
-	u32 mode = TCAM_L3MC_MODE;
-	int ret;
+	u32 mode = r->v6 ? TCAM_L3MC_MODE6 : TCAM_L3MC_MODE, off = 0;
+	int ret = 0;
 
-	if (r) {
+	if (!clear) {
 		DPNS_SET(key, MR_INTF, r->intf);
 		DPNS_SET(key, MR_PORTS, r->path.ports);
 		DPNS_SET(key, MR_IPORT, r->path.in_port);
-		DPNS_SET(key, MR_DIP, be32_to_cpu(r->group));
-		DPNS_SET(key, MR_SIP, be32_to_cpu(r->origin));
-		DPNS_SET(key, MR_OVID, r->path.in_vid);
-		dpns_field_set(mask, MR_ACTION_OFS, 32, U32_MAX);
-		dpns_field_set(mask, MR_ACTION_OFS + 32, MR_ACTION_LEN - 32,
-			       U64_MAX);
+		for (i = 0; i < (r->v6 ? MR6_ACTION_LEN : MR_ACTION_LEN); i++)
+			dpns_field_set(mask, MR_ACTION_OFS + i, 1, 1);
+		if (r->v6) {
+			dpns_mr_set_ip6(key, MR6_DIP_OFS, &r->group.in6);
+			dpns_mr_set_ip6(key, MR6_SIP_OFS, &r->origin.in6);
+			DPNS_SET(key, MR6_OVID, r->path.in_vid);
+		} else {
+			DPNS_SET(key, MR_DIP, be32_to_cpu(r->group.ip));
+			DPNS_SET(key, MR_SIP, be32_to_cpu(r->origin.ip));
+			DPNS_SET(key, MR_OVID, r->path.in_vid);
+		}
 	}
 
+	/*
+	 * The line of a new IPv6 rule may have been in IPv4 mode: take it out
+	 * of the lookups meanwhile.
+	 */
+	if (r->v6 && r->rule < 0)
+		ret = dpns_tcam_write(mr->priv, DPNS_TCAM_MODE_ID(TCAM_L3MC),
+				      line, &off, 1);
 	/* an unused rule matches address 0.0.0.0 only, so never */
-	ret = dpns_tcam_slices_write(mr->priv, TCAM_L3MC, slice, DPNS_MR_SLICES,
-				     DPNS_TCAM_MASK(line), mask);
 	if (!ret)
-		ret = dpns_tcam_slices_write(mr->priv, TCAM_L3MC, slice,
-					     DPNS_MR_SLICES,
+		ret = dpns_tcam_slices_write(mr->priv, TCAM_L3MC, slice, slices,
+					     DPNS_TCAM_MASK(line), mask);
+	if (!ret)
+		ret = dpns_tcam_slices_write(mr->priv, TCAM_L3MC, slice, slices,
 					     DPNS_TCAM_KEY(line), key);
-	if (!ret && r)
+	if (!ret && !clear)
 		ret = dpns_tcam_write(mr->priv, DPNS_TCAM_MODE_ID(TCAM_L3MC),
 				      line, &mode, 1);
 
@@ -354,12 +430,12 @@ static void dpns_mr_unoffload(struct dpns_mr *mr, struct dpns_mroute *r)
 	/* back to the host first */
 	dpns_mr_group_mac(r, addr);
 	dpns_mac_mroute_put(priv, addr);
-	dpns_mr_rule_write(mr, r->rule, NULL);
+	dpns_mr_rule_write(mr, r->rule, r, true);
 	dpns_vlan_mc_ports(priv, r->path.in_vid, 0, r->path.ports);
 	dpns_mr_in_port_put(mr, r->path.in_port);
 	dpns_vlan_put(priv, r->path.in_vid, r->path.in_port);
 	dpns_intf_put(priv, r->intf);
-	clear_bit(r->rule, mr->used);
+	bitmap_clear(mr->used, r->rule, dpns_mr_rule_size(r));
 	r->rule = -1;
 	r->mfc->mfc_flags &= ~MFC_OFFLOAD;
 }
@@ -368,12 +444,14 @@ static int dpns_mr_offload(struct dpns_mr *mr, struct dpns_mroute *r,
 			   const struct dpns_mr_path *path)
 {
 	struct dpns_priv *priv = mr->priv;
-	unsigned int rule;
+	unsigned int size = dpns_mr_rule_size(r);
+	unsigned long rule;
 	u8 addr[ETH_ALEN];
 	int ret;
 
-	rule = find_first_zero_bit(mr->used, DPNS_MR_RULES);
-	if (rule == DPNS_MR_RULES)
+	rule = bitmap_find_next_zero_area(mr->used, DPNS_MR_RULES, 0, size,
+					  size - 1);
+	if (rule >= DPNS_MR_RULES)
 		return -ENOSPC;
 
 	ret = dpns_intf_get(priv, path->smac, path->out_vid, DPNS_NO_PPPOE, 0);
@@ -393,7 +471,7 @@ static int dpns_mr_offload(struct dpns_mr *mr, struct dpns_mroute *r,
 	ret = dpns_mr_in_port_get(mr, path->in_port);
 	if (ret)
 		goto err_mc_ports;
-	ret = dpns_mr_rule_write(mr, rule, r);
+	ret = dpns_mr_rule_write(mr, rule, r, false);
 	if (ret)
 		goto err_rule;
 	/* from here on the packets get to the rule */
@@ -402,13 +480,13 @@ static int dpns_mr_offload(struct dpns_mr *mr, struct dpns_mroute *r,
 	if (ret)
 		goto err_rule;
 
-	set_bit(rule, mr->used);
+	bitmap_set(mr->used, rule, size);
 	r->rule = rule;
 	r->mfc->mfc_flags |= MFC_OFFLOAD;
 	return 0;
 
 err_rule:
-	dpns_mr_rule_write(mr, rule, NULL);
+	dpns_mr_rule_write(mr, rule, r, true);
 	dpns_mr_in_port_put(mr, path->in_port);
 err_mc_ports:
 	dpns_vlan_mc_ports(priv, path->in_vid, 0, path->ports);
@@ -428,7 +506,7 @@ static int dpns_mr_ports_set(struct dpns_mr *mr, struct dpns_mroute *r,
 	ret = dpns_vlan_mc_ports(mr->priv, r->path.in_vid, ports, 0);
 	r->path.ports = ports;
 	if (!ret)
-		ret = dpns_mr_rule_write(mr, r->rule, r);
+		ret = dpns_mr_rule_write(mr, r->rule, r, false);
 	dpns_vlan_mc_ports(mr->priv, r->path.in_vid, 0, old);
 
 	return ret;
@@ -464,16 +542,28 @@ static void dpns_mr_route_sync(struct dpns_mr *mr, struct dpns_mroute *r)
 static unsigned int dpns_mr_hook(void *arg, struct sk_buff *skb,
 				 const struct nf_hook_state *state)
 {
-	const struct iphdr *iph = ip_hdr(skb);
+	bool v6 = state->pf == NFPROTO_IPV6;
+	union nf_inet_addr origin = {}, group = {};
 	struct dpns_mr *mr = arg;
 	struct dpns_mroute *r;
 
-	if (!ipv4_is_multicast(iph->daddr) ||
-	    !(IPCB(skb)->flags & IPSKB_FORWARDED))
-		return NF_ACCEPT;
+	if (v6) {
+		if (!ipv6_addr_is_multicast(&ipv6_hdr(skb)->daddr) ||
+		    !(IP6CB(skb)->flags & IP6SKB_FORWARDED))
+			return NF_ACCEPT;
+		origin.in6 = ipv6_hdr(skb)->saddr;
+		group.in6 = ipv6_hdr(skb)->daddr;
+	} else {
+		if (!ipv4_is_multicast(ip_hdr(skb)->daddr) ||
+		    !(IPCB(skb)->flags & IPSKB_FORWARDED))
+			return NF_ACCEPT;
+		origin.ip = ip_hdr(skb)->saddr;
+		group.ip = ip_hdr(skb)->daddr;
+	}
 
 	list_for_each_entry_rcu(r, &mr->routes, node) {
-		if (r->group != iph->daddr || r->origin != iph->saddr)
+		if (r->v6 != v6 || !nf_inet_addr_cmp(&r->group, &group) ||
+		    !nf_inet_addr_cmp(&r->origin, &origin))
 			continue;
 		if (READ_ONCE(r->accepted) != state->out->ifindex) {
 			WRITE_ONCE(r->accepted, state->out->ifindex);
@@ -494,8 +584,10 @@ static void dpns_mr_hook_update(struct dpns_mr *mr)
 	if (want == mr->hook)
 		return;
 	if (!want)
-		nf_unregister_net_hook(&init_net, &mr->hook_ops);
-	else if (nf_register_net_hook(&init_net, &mr->hook_ops))
+		nf_unregister_net_hooks(&init_net, mr->hook_ops,
+					ARRAY_SIZE(mr->hook_ops));
+	else if (nf_register_net_hooks(&init_net, mr->hook_ops,
+				       ARRAY_SIZE(mr->hook_ops)))
 		return;
 	mr->hook = want;
 }
@@ -563,9 +655,11 @@ static void dpns_mr_route_del(struct dpns_mr *mr, struct dpns_mroute *r)
 
 /* a route was added, changed or removed, RTNL */
 static void dpns_mr_route_event(struct dpns_mr *mr, unsigned long event,
-				struct mr_mfc *mfc)
+				struct mr_mfc *mfc, bool v6)
 {
-	const struct mfc_cache *c = container_of(mfc, struct mfc_cache, _c);
+	union nf_inet_addr origin = {}, group = {}, any = {};
+	const struct mfc6_cache *c6;
+	const struct mfc_cache *c;
 	struct dpns_mroute *r;
 
 	list_for_each_entry(r, &mr->routes, node) {
@@ -581,8 +675,18 @@ static void dpns_mr_route_event(struct dpns_mr *mr, unsigned long event,
 		return;
 	}
 
+	if (v6) {
+		c6 = container_of(mfc, struct mfc6_cache, _c);
+		origin.in6 = c6->mf6c_origin;
+		group.in6 = c6->mf6c_mcastgrp;
+	} else {
+		c = container_of(mfc, struct mfc_cache, _c);
+		origin.ip = c->mfc_origin;
+		group.ip = c->mfc_mcastgrp;
+	}
 	/* (*,G) routes get packets from the host for lack of an (S,G) rule */
-	if (event == FIB_EVENT_ENTRY_DEL || !c->mfc_origin || !c->mfc_mcastgrp)
+	if (event == FIB_EVENT_ENTRY_DEL || nf_inet_addr_cmp(&origin, &any) ||
+	    nf_inet_addr_cmp(&group, &any))
 		return;
 	r = kzalloc(sizeof(*r), GFP_KERNEL);
 	if (!r)
@@ -590,18 +694,19 @@ static void dpns_mr_route_event(struct dpns_mr *mr, unsigned long event,
 	mr_cache_hold(mfc);
 	r->mfc = mfc;
 	r->parent = mfc->mfc_parent;
-	r->origin = c->mfc_origin;
-	r->group = c->mfc_mcastgrp;
+	r->v6 = v6;
+	r->origin = origin;
+	r->group = group;
 	r->rule = -1;
 	list_add_tail_rcu(&r->node, &mr->routes);
 }
 
-static void dpns_mr_vif_set(struct dpns_mr *mr, unsigned int vif,
+static void dpns_mr_vif_set(struct dpns_mr *mr, bool v6, unsigned int vif,
 			    struct net_device *dev)
 {
-	netdev_put(mr->vif[vif].dev, &mr->vif[vif].tracker);
-	mr->vif[vif].dev = dev;
-	netdev_hold(dev, &mr->vif[vif].tracker, GFP_KERNEL);
+	netdev_put(mr->vif[v6][vif].dev, &mr->vif[v6][vif].tracker);
+	mr->vif[v6][vif].dev = dev;
+	netdev_hold(dev, &mr->vif[v6][vif].tracker, GFP_KERNEL);
 }
 
 static void dpns_mr_event_work(struct work_struct *work)
@@ -613,13 +718,13 @@ static void dpns_mr_event_work(struct work_struct *work)
 	switch (w->event) {
 	case FIB_EVENT_VIF_ADD:
 	case FIB_EVENT_VIF_DEL:
-		dpns_mr_vif_set(mr, w->vif,
+		dpns_mr_vif_set(mr, w->v6, w->vif,
 				w->event == FIB_EVENT_VIF_ADD ? w->dev : NULL);
 		atomic_set(&mr->reset, 1);
 		netdev_put(w->dev, &w->tracker);
 		break;
 	default:
-		dpns_mr_route_event(mr, w->event, w->mfc);
+		dpns_mr_route_event(mr, w->event, w->mfc, w->v6);
 		mr_cache_put(w->mfc);
 		break;
 	}
@@ -637,21 +742,24 @@ static int dpns_mr_fib_event(struct notifier_block *nb, unsigned long event,
 	struct mfc_entry_notifier_info *mfc = ptr;
 	struct vif_entry_notifier_info *vif = ptr;
 	struct fib_notifier_info *info = ptr;
+	bool v6 = info->family == RTNL_FAMILY_IP6MR;
+	u32 table = v6 ? RT6_TABLE_DFLT : RT_TABLE_DEFAULT;
 	struct dpns_mr_work *w;
 
-	if (info->family != RTNL_FAMILY_IPMR)
+	BUILD_BUG_ON(MAXMIFS > MAXVIFS);
+	if (info->family != RTNL_FAMILY_IPMR && !v6)
 		return NOTIFY_DONE;
 
 	switch (event) {
 	case FIB_EVENT_VIF_ADD:
 	case FIB_EVENT_VIF_DEL:
-		if (vif->tb_id != RT_TABLE_DEFAULT || vif->vif_index >= MAXVIFS)
+		if (vif->tb_id != table || vif->vif_index >= MAXVIFS)
 			return NOTIFY_DONE;
 		break;
 	case FIB_EVENT_ENTRY_ADD:
 	case FIB_EVENT_ENTRY_REPLACE:
 	case FIB_EVENT_ENTRY_DEL:
-		if (mfc->tb_id != RT_TABLE_DEFAULT)
+		if (mfc->tb_id != table)
 			return NOTIFY_DONE;
 		break;
 	default:
@@ -664,6 +772,7 @@ static int dpns_mr_fib_event(struct notifier_block *nb, unsigned long event,
 	INIT_WORK(&w->work, dpns_mr_event_work);
 	w->mr = mr;
 	w->event = event;
+	w->v6 = v6;
 	if (event == FIB_EVENT_VIF_ADD || event == FIB_EVENT_VIF_DEL) {
 		w->vif = vif->vif_index;
 		w->dev = vif->dev;
@@ -687,8 +796,10 @@ static void dpns_mr_flush(struct dpns_mr *mr)
 	rtnl_lock();
 	list_for_each_entry_safe(r, tmp, &mr->routes, node)
 		dpns_mr_route_del(mr, r);
-	for (i = 0; i < MAXVIFS; i++)
-		dpns_mr_vif_set(mr, i, NULL);
+	for (i = 0; i < MAXVIFS; i++) {
+		dpns_mr_vif_set(mr, false, i, NULL);
+		dpns_mr_vif_set(mr, true, i, NULL);
+	}
 	dpns_mr_hook_update(mr);
 	rtnl_unlock();
 }
@@ -712,7 +823,10 @@ void dpns_mr_show(struct dpns_priv *priv, struct seq_file *s)
 
 	rtnl_lock();
 	list_for_each_entry(r, &mr->routes, node) {
-		seq_printf(s, "%pI4 %pI4", &r->origin, &r->group);
+		if (r->v6)
+			seq_printf(s, "%pI6c %pI6c", &r->origin, &r->group);
+		else
+			seq_printf(s, "%pI4 %pI4", &r->origin, &r->group);
 		if (r->rule >= 0) {
 			seq_printf(s, " port %u vlan %u to ports %#x vlan %u rule %d\n",
 				   r->path.in_port, r->path.in_vid,
@@ -732,7 +846,7 @@ void dpns_mr_show(struct dpns_priv *priv, struct seq_file *s)
 int dpns_mr_init(struct dpns_priv *priv)
 {
 	struct dpns_mr *mr;
-	int ret;
+	int ret, i;
 
 	mr = devm_kzalloc(priv->dev, sizeof(*mr), GFP_KERNEL);
 	if (!mr)
@@ -741,11 +855,13 @@ int dpns_mr_init(struct dpns_priv *priv)
 	INIT_LIST_HEAD(&mr->routes);
 	INIT_WORK(&mr->sync_work, dpns_mr_sync_work);
 	INIT_DELAYED_WORK(&mr->poll_work, dpns_mr_poll_work);
-	mr->hook_ops.hook = dpns_mr_hook;
-	mr->hook_ops.priv = mr;
-	mr->hook_ops.pf = NFPROTO_IPV4;
-	mr->hook_ops.hooknum = NF_INET_POST_ROUTING;
-	mr->hook_ops.priority = NF_IP_PRI_LAST;
+	for (i = 0; i < ARRAY_SIZE(mr->hook_ops); i++) {
+		mr->hook_ops[i].hook = dpns_mr_hook;
+		mr->hook_ops[i].priv = mr;
+		mr->hook_ops[i].pf = i ? NFPROTO_IPV6 : NFPROTO_IPV4;
+		mr->hook_ops[i].hooknum = NF_INET_POST_ROUTING;
+		mr->hook_ops[i].priority = INT_MAX;
+	}
 	mr->wq = alloc_ordered_workqueue("dpns_mr", 0);
 	if (!mr->wq)
 		return -ENOMEM;
