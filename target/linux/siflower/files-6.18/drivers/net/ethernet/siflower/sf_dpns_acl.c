@@ -15,6 +15,11 @@
  * lookups, so the rule takes one line if no other port has one, and otherwise
  * a line for each aligned range of 1, 2 or 4 ports. The IACL can also match
  * words of the packet itself, used for the EtherType, VLAN tag and DSCP.
+ *
+ * A passed packet can get a priority (TMU queue), and the NPU can write the
+ * same 3-bit value to the class selector (upper 3 bits) of its DSCP, keeping
+ * the lower 3 bits and ECN. Like the other actions, this only changes the
+ * packets the NPU forwards itself; the software action does the rest.
  */
 #include <linux/bitfield.h>
 #include <linux/clk.h>
@@ -29,6 +34,7 @@
 #include <linux/unaligned.h>
 #include <net/flow_offload.h>
 #include <net/pkt_cls.h>
+#include <linux/tc_act/tc_csum.h>
 
 #include "dpns.h"
 #include "sf_dpns_se.h"
@@ -124,7 +130,11 @@ enum {
 #define ACL_ACT_PASS			0
 #define ACL_ACT_DROP			1
 #define ACL_ACT_SPL			7	/* pass within the rate limiter */
-/* pkt_ctrl of pass: the priority (TMU queue) of the packet */
+/*
+ * pkt_ctrl of pass: a priority, used as the TMU queue of the packet and/or
+ * as the class selector of its DSCP
+ */
+#define ACL_CTRL_DSCP_EN		BIT(5)
 #define ACL_CTRL_PRIO			GENMASK(8, 6)
 #define ACL_CTRL_PRIO_EN		BIT(9)
 /* pkt_ctrl of the rate limiter policy: its index */
@@ -598,6 +608,42 @@ static int dpns_acl_parse_match(struct flow_cls_offload *f,
 	return 0;
 }
 
+/*
+ * The class selector of the DSCP from a pedit of the TOS (IPv4) or traffic
+ * class (IPv6) that sets its upper 3 bits and keeps the rest:
+ * "pedit ex munge ip dsfield set 0x60 retain 0xe0" sets class 3.
+ */
+static int dpns_acl_parse_dscp(const struct flow_action_entry *act,
+			       u16 n_proto, int *class,
+			       struct netlink_ext_ack *extack)
+{
+	u32 mask = be32_to_cpu((__force __be32)act->mangle.mask);
+	u32 val = be32_to_cpu((__force __be32)act->mangle.val);
+	unsigned int shift;
+	u32 field;
+
+	if (act->mangle.htype == FLOW_ACT_MANGLE_HDR_TYPE_IP4 &&
+	    n_proto == ETH_P_IP)
+		shift = 21;	/* TOS in bits 23:16 of the first word */
+	else if (act->mangle.htype == FLOW_ACT_MANGLE_HDR_TYPE_IP6 &&
+		 n_proto == ETH_P_IPV6)
+		shift = 25;	/* traffic class in bits 27:20 */
+	else
+		goto unsupported;
+
+	field = 7 << shift;
+	if (act->mangle.offset || ~mask != field || (val & ~field) ||
+	    (*class >= 0 && *class != val >> shift))
+		goto unsupported;
+	*class = val >> shift;
+	return 0;
+
+unsupported:
+	NL_SET_ERR_MSG_MOD(extack,
+			   "Pedit: only the upper 3 DSCP bits (retain 0xe0) of the protocol of the rule");
+	return -EOPNOTSUPP;
+}
+
 static int dpns_acl_parse_action(struct flow_cls_offload *f,
 				 struct dpns_acl_rule *rule,
 				 struct netlink_ext_ack *extack)
@@ -605,7 +651,15 @@ static int dpns_acl_parse_action(struct flow_cls_offload *f,
 	struct flow_rule *fr = flow_cls_offload_flow_rule(f);
 	const struct flow_action_entry *act;
 	u32 policy = ACL_ACT_PASS, ctrl = 0;
-	int i;
+	int i, ret, prio = -1, class = -1;
+	u16 n_proto = 0;
+
+	if (flow_rule_match_key(fr, FLOW_DISSECTOR_KEY_BASIC)) {
+		struct flow_match_basic m;
+
+		flow_rule_match_basic(fr, &m);
+		n_proto = ntohs(m.key->n_proto) & ntohs(m.mask->n_proto);
+	}
 
 	if (!flow_action_basic_hw_stats_check(&fr->action, extack))
 		return -EOPNOTSUPP;
@@ -628,8 +682,19 @@ static int dpns_acl_parse_action(struct flow_cls_offload *f,
 				NL_SET_ERR_MSG_MOD(extack, "Priority 0-7 only");
 				return -EOPNOTSUPP;
 			}
-			ctrl = FIELD_PREP(ACL_CTRL_PRIO, act->priority) |
-			       ACL_CTRL_PRIO_EN;
+			prio = act->priority;
+			break;
+		case FLOW_ACTION_MANGLE:
+			ret = dpns_acl_parse_dscp(act, n_proto, &class, extack);
+			if (ret)
+				return ret;
+			break;
+		case FLOW_ACTION_CSUM:
+			/* the NPU updates the IPv4 header checksum itself */
+			if (act->csum_flags != TCA_CSUM_UPDATE_FLAG_IPV4HDR) {
+				NL_SET_ERR_MSG_MOD(extack, "Csum: IPv4 header only");
+				return -EOPNOTSUPP;
+			}
 			break;
 		case FLOW_ACTION_POLICE:
 			/* the NPU counts packets, not bytes */
@@ -649,8 +714,16 @@ static int dpns_acl_parse_action(struct flow_cls_offload *f,
 			return -EOPNOTSUPP;
 		}
 	}
+	if (prio >= 0 && class >= 0 && prio != class) {
+		NL_SET_ERR_MSG_MOD(extack, "The priority and the DSCP class must be the same");
+		return -EOPNOTSUPP;
+	}
+	if (prio >= 0)
+		ctrl = FIELD_PREP(ACL_CTRL_PRIO, prio) | ACL_CTRL_PRIO_EN;
+	if (class >= 0)
+		ctrl |= FIELD_PREP(ACL_CTRL_PRIO, class) | ACL_CTRL_DSCP_EN;
 	if (ctrl && policy != ACL_ACT_PASS) {
-		NL_SET_ERR_MSG_MOD(extack, "Priority only for passed packets");
+		NL_SET_ERR_MSG_MOD(extack, "Priority and DSCP only for passed packets");
 		return -EOPNOTSUPP;
 	}
 
