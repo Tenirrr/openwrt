@@ -4,13 +4,16 @@
  *
  * The NPU has an ingress ACL (IACL) before the L2 and NAT lookups and an
  * egress ACL (EACL) after them, each a TCAM block of 16 lines. Every line
- * holds one rule here: a 576-bit key (MAC and IP addresses, ports, protocol,
- * VLAN, ingress/egress port) with a "don't care" mask, and the action of the
- * rule. The first matching line wins, so the rules of a block are kept in tc
- * priority order and the lines that change are rewritten in place.
+ * holds a 576-bit key (MAC and IP addresses, ports, protocol, VLAN,
+ * ingress/egress port) with a "don't care" mask, and an action. The first
+ * matching line wins, so the rules of a block are kept in tc priority order
+ * and the lines that change are rewritten in place.
  *
  * Filters on the clsact ingress of an Ethernet port go to the IACL, filters
- * on its egress to the EACL; both match that port. The IACL can also match
+ * on its egress to the EACL; both match that port. The filters of a shared tc
+ * block are one rule for all ports of the block. Only ports with a block do
+ * lookups, so the rule takes one line if no other port has one, and otherwise
+ * a line for each aligned range of 1, 2 or 4 ports. The IACL can also match
  * words of the packet itself, used for the EtherType, VLAN tag and DSCP.
  */
 #include <linux/bitfield.h>
@@ -130,13 +133,22 @@ enum {
 struct dpns_acl_rule {
 	struct list_head node;
 	unsigned long cookie;
+	const struct flow_block *block;
 	u32 prio;
-	/* the key and the "don't care" bits of the line */
+	u8 ports;			/* bitmap */
+	/* the key and the "don't care" bits of the lines, without the port */
 	u32 key[ACL_WORDS];
 	u32 mask[ACL_WORDS];
 	/* police action: packets per second, and its rate limiter or -1 */
 	u64 rate;
 	int spl;
+};
+
+/* what a TCAM line has to hold: @rule for @size ports from @port on */
+struct dpns_acl_slot {
+	const struct dpns_acl_rule *rule;
+	u8 port;
+	u8 size;
 };
 
 /* what a TCAM line holds */
@@ -149,9 +161,11 @@ struct dpns_acl_line {
 
 struct dpns_acl_table {
 	unsigned int block;		/* TCAM block */
+	/* the tc blocks of the ports, NULL: the port does no lookups */
+	const struct flow_block *port_block[DPNS_PHYS_PORTS];
+	unsigned int port_ofs;		/* of the port in the key */
 	struct list_head rules;		/* in priority order */
-	unsigned int count;
-	unsigned int synced;		/* rules in the TCAM */
+	unsigned int synced;		/* lines in use */
 	struct dpns_acl_line line[DPNS_TCAM_LINES];
 };
 
@@ -167,6 +181,7 @@ struct dpns_acl {
 /* the tc block of a port direction */
 struct dpns_acl_block {
 	struct dpns_acl *acl;
+	const struct flow_block *block;
 	unsigned int port;
 	bool egress;
 };
@@ -220,17 +235,37 @@ static int dpns_acl_line_mode(struct dpns_priv *priv, unsigned int block,
 	return dpns_tcam_write(priv, DPNS_TCAM_MODE_ID(block), line, &mode, 1);
 }
 
-/* make line @index of @t hold @rule, or nothing; invalid while it changes */
+/* match @val under @mask: clear the "don't care" bits that matter */
+static void dpns_acl_match_key(u32 *key, u32 *dc, unsigned int ofs,
+			       unsigned int len, u64 val, u64 mask)
+{
+	u64 care = len == 64 ? mask : mask & GENMASK_ULL(len - 1, 0);
+	u64 dont_care = dpns_field_get(dc, ofs, len) & ~care;
+
+	dpns_field_set(key, ofs, len, val & care);
+	dpns_field_set(dc, ofs, len, dont_care);
+}
+
+/* make line @index of @t hold @slot, or nothing; invalid while it changes */
 static int dpns_acl_line_write(struct dpns_acl *acl, struct dpns_acl_table *t,
-			       unsigned int index, const struct dpns_acl_rule *rule)
+			       unsigned int index,
+			       const struct dpns_acl_slot *slot)
 {
 	struct dpns_acl_line *line = &t->line[index];
+	const struct dpns_acl_rule *rule = slot->rule;
 	struct dpns_priv *priv = acl->priv;
+	u32 key[ACL_WORDS], mask[ACL_WORDS];
 	int ret;
 
+	if (rule) {
+		memcpy(key, rule->key, sizeof(key));
+		memcpy(mask, rule->mask, sizeof(mask));
+		dpns_acl_match_key(key, mask, t->port_ofs, ACL_IVPORT_LEN,
+				   slot->port, ~(u64)(slot->size - 1));
+	}
 	if (!line->unknown && line->valid == !!rule &&
-	    (!rule || (!memcmp(line->key, rule->key, sizeof(line->key)) &&
-		       !memcmp(line->mask, rule->mask, sizeof(line->mask)))))
+	    (!rule || (!memcmp(line->key, key, sizeof(key)) &&
+		       !memcmp(line->mask, mask, sizeof(mask)))))
 		return 0;
 
 	line->unknown = true;
@@ -241,19 +276,18 @@ static int dpns_acl_line_write(struct dpns_acl *acl, struct dpns_acl_table *t,
 	line->valid = false;
 	if (rule) {
 		ret = dpns_tcam_slices_write(priv, t->block, 0, DPNS_TCAM_SLICES,
-					     DPNS_TCAM_KEY(index), rule->key);
+					     DPNS_TCAM_KEY(index), key);
 		if (!ret)
 			ret = dpns_tcam_slices_write(priv, t->block, 0,
 						     DPNS_TCAM_SLICES,
-						     DPNS_TCAM_MASK(index),
-						     rule->mask);
+						     DPNS_TCAM_MASK(index), mask);
 		if (!ret)
 			ret = dpns_acl_line_mode(priv, t->block, index,
 						 TCAM_KMD_ACL_MODE7);
 		if (ret)
 			return ret;
-		memcpy(line->key, rule->key, sizeof(line->key));
-		memcpy(line->mask, rule->mask, sizeof(line->mask));
+		memcpy(line->key, key, sizeof(key));
+		memcpy(line->mask, mask, sizeof(mask));
 		line->valid = true;
 	}
 	line->unknown = false;
@@ -261,29 +295,86 @@ static int dpns_acl_line_write(struct dpns_acl *acl, struct dpns_acl_table *t,
 	return 0;
 }
 
-/*
- * Bring the TCAM block of @t up to date with its rules. Rules are either
- * added, which moves the rules after them down, or removed, which moves them
- * up. The changed lines are rewritten in place, from the last line up when
- * rules were added and from the top otherwise: a rule reaches its new line
- * before its old line changes, so the other rules stay in force, in order,
- * while the block is updated.
- */
-static int dpns_acl_sync(struct dpns_acl *acl, struct dpns_acl_table *t)
+/* the ports of @t with the tc block @block, or with any block */
+static unsigned int dpns_acl_ports(const struct dpns_acl_table *t,
+				   const struct flow_block *block)
 {
-	const struct dpns_acl_rule *rules[DPNS_TCAM_LINES] = {};
-	bool added = t->count > t->synced;
+	unsigned int port, ports = 0;
+
+	for (port = 0; port < DPNS_PHYS_PORTS; port++)
+		if (t->port_block[port] &&
+		    (!block || t->port_block[port] == block))
+			ports |= BIT(port);
+
+	return ports;
+}
+
+/*
+ * Split the ports of @rule into aligned ranges that a line can match. Ports
+ * that do no lookups may be in any range. Returns the number of ranges, and
+ * stores up to @max of them in @slot.
+ */
+static unsigned int dpns_acl_slots(const struct dpns_acl_table *t,
+				   const struct dpns_acl_rule *rule,
+				   struct dpns_acl_slot *slot, unsigned int max)
+{
+	unsigned int active = dpns_acl_ports(t, NULL);
+	unsigned int ports = rule->ports | ~active;
+	unsigned int port = 0, size, n = 0;
+
+	active &= rule->ports;
+	while (port < DPNS_PHYS_PORTS) {
+		if (!(ports & BIT(port))) {
+			port++;
+			continue;
+		}
+		size = 1;
+		while (size < 8 && !(port & size) &&
+		       !(GENMASK(port + 2 * size - 1, port) & ~ports))
+			size *= 2;
+		if (GENMASK(port + size - 1, port) & active) {
+			if (n < max)
+				slot[n] = (struct dpns_acl_slot){ rule, port, size };
+			n++;
+		}
+		port += size;
+	}
+
+	return n;
+}
+
+/*
+ * Bring the TCAM block of @t up to date with its rules. When the rules need
+ * more lines than before, those after the change move down, otherwise up. The
+ * changed lines are rewritten in place, from the last line up in the first
+ * case and from the top in the second: a rule reaches its new line before its
+ * old line changes, so the other rules stay in force, in order, while the
+ * block is updated. Only when a port gets its first block or loses it, a rule
+ * may be off for the time it takes to write a line.
+ */
+static int dpns_acl_sync(struct dpns_acl *acl, struct dpns_acl_table *t,
+			 struct netlink_ext_ack *extack)
+{
+	struct dpns_acl_slot slot[DPNS_TCAM_LINES] = {};
 	struct dpns_acl_rule *rule;
 	unsigned int n = 0, i;
+	bool added;
 	int ret;
 
-	list_for_each_entry(rule, &t->rules, node)
-		rules[n++] = rule;
+	list_for_each_entry(rule, &t->rules, node) {
+		n += dpns_acl_slots(t, rule, slot + n,
+				    DPNS_TCAM_LINES - n);
+		if (n > DPNS_TCAM_LINES) {
+			NL_SET_ERR_MSG_MOD(extack, "ACL table full");
+			return -ENOSPC;
+		}
+	}
+	added = n > t->synced;
 
 	for (i = 0; i < DPNS_TCAM_LINES; i++) {
 		unsigned int line = added ? DPNS_TCAM_LINES - 1 - i : i;
 
-		ret = dpns_acl_line_write(acl, t, line, rules[line]);
+		ret = dpns_acl_line_write(acl, t, line, &slot[line]);
 		if (ret)
 			return ret;
 	}
@@ -292,15 +383,10 @@ static int dpns_acl_sync(struct dpns_acl *acl, struct dpns_acl_table *t)
 	return 0;
 }
 
-/* match @val under @mask: clear the "don't care" bits that matter */
 static void dpns_acl_match(struct dpns_acl_rule *rule, unsigned int ofs,
 			   unsigned int len, u64 val, u64 mask)
 {
-	u64 care = len == 64 ? mask : mask & GENMASK_ULL(len - 1, 0);
-	u64 dont_care = dpns_field_get(rule->mask, ofs, len) & ~care;
-
-	dpns_field_set(rule->key, ofs, len, val & care);
-	dpns_field_set(rule->mask, ofs, len, dont_care);
+	dpns_acl_match_key(rule->key, rule->mask, ofs, len, val, mask);
 }
 
 static void dpns_acl_match_ip6(struct dpns_acl_rule *rule, unsigned int ofs,
@@ -585,75 +671,83 @@ static struct dpns_acl_rule *dpns_acl_find(struct dpns_acl_table *t,
 	return NULL;
 }
 
+static void dpns_acl_del(struct dpns_acl *acl, struct dpns_acl_rule *rule)
+{
+	list_del(&rule->node);
+	dpns_acl_spl_put(acl, rule);
+	kfree(rule);
+}
+
+/* tc calls this for every port of a shared block, the first call does it all */
 static int dpns_acl_replace(struct dpns_acl_block *ab,
 			    struct flow_cls_offload *f)
 {
 	struct dpns_acl_table *t = &ab->acl->table[ab->egress];
 	struct netlink_ext_ack *extack = f->common.extack;
 	struct dpns_acl_rule *rule, *pos;
-	int ret;
+	int ret = 0;
 
 	if (f->common.chain_index) {
 		NL_SET_ERR_MSG_MOD(extack, "Only chain 0");
 		return -EOPNOTSUPP;
 	}
 
+	mutex_lock(&ab->acl->lock);
+	if (dpns_acl_find(t, f->cookie))
+		goto out;
+
 	rule = kzalloc(sizeof(*rule), GFP_KERNEL);
-	if (!rule)
-		return -ENOMEM;
+	if (!rule) {
+		ret = -ENOMEM;
+		goto out;
+	}
 	rule->cookie = f->cookie;
+	rule->block = ab->block;
 	rule->prio = f->common.prio;
+	rule->ports = dpns_acl_ports(t, ab->block);
 	rule->spl = -1;
 	memset(rule->mask, 0xff, sizeof(rule->mask));
-	/* the port of the block */
-	if (ab->egress)
-		dpns_acl_match(rule, ACL_OVPORT_OFS, ACL_OVPORT_LEN, ab->port, ~0ULL);
-	else
-		dpns_acl_match(rule, ACL_IVPORT_OFS, ACL_IVPORT_LEN, ab->port, ~0ULL);
 
 	ret = dpns_acl_parse_match(f, rule, ab->egress, extack);
 	if (!ret)
 		ret = dpns_acl_parse_action(f, rule, extack);
-	if (ret)
-		goto err_free;
-
-	mutex_lock(&ab->acl->lock);
-	if (dpns_acl_find(t, f->cookie)) {
-		ret = -EEXIST;
-		goto err_unlock;
+	if (!ret)
+		ret = dpns_acl_spl_get(ab->acl, rule, extack);
+	if (ret) {
+		kfree(rule);
+		goto out;
 	}
-	if (t->count == DPNS_TCAM_LINES) {
-		NL_SET_ERR_MSG_MOD(extack, "ACL table full");
-		ret = -ENOSPC;
-		goto err_unlock;
-	}
-	ret = dpns_acl_spl_get(ab->acl, rule, extack);
-	if (ret)
-		goto err_unlock;
 
 	/* after the rules of the same or a higher priority (lower number) */
 	list_for_each_entry(pos, &t->rules, node)
 		if (pos->prio > rule->prio)
 			break;
 	list_add_tail(&rule->node, &pos->node);
-	t->count++;
 
-	ret = dpns_acl_sync(ab->acl, t);
+	ret = dpns_acl_sync(ab->acl, t, extack);
 	if (ret) {
-		list_del(&rule->node);
-		t->count--;
-		dpns_acl_sync(ab->acl, t);
-		dpns_acl_spl_put(ab->acl, rule);
-		goto err_unlock;
+		dpns_acl_del(ab->acl, rule);
+		dpns_acl_sync(ab->acl, t, NULL);
 	}
+out:
 	mutex_unlock(&ab->acl->lock);
-	return 0;
 
-err_unlock:
-	mutex_unlock(&ab->acl->lock);
-err_free:
-	kfree(rule);
 	return ret;
+}
+
+/*
+ * Remove a filter, or only its port if that leaves the block: then the port
+ * does no lookups any more, and the rule needs no more lines than before.
+ */
+static void dpns_acl_remove(struct dpns_acl_block *ab, struct dpns_acl_table *t,
+			    struct dpns_acl_rule *rule)
+{
+	if (t->port_block[ab->port] != ab->block)
+		rule->ports &= ~BIT(ab->port);
+	else
+		rule->ports = 0;
+	if (!rule->ports)
+		dpns_acl_del(ab->acl, rule);
 }
 
 static int dpns_acl_destroy(struct dpns_acl_block *ab,
@@ -665,15 +759,12 @@ static int dpns_acl_destroy(struct dpns_acl_block *ab,
 	mutex_lock(&ab->acl->lock);
 	rule = dpns_acl_find(t, f->cookie);
 	if (rule) {
-		list_del(&rule->node);
-		t->count--;
-		dpns_acl_sync(ab->acl, t);
-		dpns_acl_spl_put(ab->acl, rule);
-		kfree(rule);
+		dpns_acl_remove(ab, t, rule);
+		dpns_acl_sync(ab->acl, t, NULL);
 	}
 	mutex_unlock(&ab->acl->lock);
 
-	return rule ? 0 : -ENOENT;
+	return 0;
 }
 
 static int dpns_acl_cb(enum tc_setup_type type, void *type_data, void *cb_priv)
@@ -697,29 +788,75 @@ static int dpns_acl_cb(enum tc_setup_type type, void *type_data, void *cb_priv)
 	}
 }
 
+/* let the ports with a block do lookups */
+static void dpns_acl_lookups(struct dpns_acl *acl, bool egress)
+{
+	unsigned int ports = dpns_acl_ports(&acl->table[egress], NULL);
+
+	if (egress)
+		dpns_w32(acl->priv, NPU_EACL_MPP_CFG2,
+			 FIELD_PREP(EACL_OVPORTS, ports));
+	else
+		dpns_rmw(acl->priv, NPU_IACL_MPP_CFG1, IACL_IVPORTS,
+			 FIELD_PREP(IACL_IVPORTS, ports));
+}
+
+static int dpns_acl_bind(struct dpns_acl_block *ab,
+			 struct netlink_ext_ack *extack)
+{
+	struct dpns_acl_table *t = &ab->acl->table[ab->egress];
+	struct dpns_acl_rule *rule;
+	int ret;
+
+	mutex_lock(&ab->acl->lock);
+	/* tc refuses to add a port to a block with offloaded filters */
+	list_for_each_entry(rule, &t->rules, node) {
+		if (rule->block == ab->block) {
+			ret = -EOPNOTSUPP;
+			goto out;
+		}
+	}
+
+	/* the rules of other blocks must not match the port */
+	t->port_block[ab->port] = ab->block;
+	ret = dpns_acl_sync(ab->acl, t, extack);
+	if (ret) {
+		t->port_block[ab->port] = NULL;
+		dpns_acl_sync(ab->acl, t, NULL);
+		goto out;
+	}
+	dpns_acl_lookups(ab->acl, ab->egress);
+out:
+	mutex_unlock(&ab->acl->lock);
+
+	return ret;
+}
+
+static void dpns_acl_unbind(struct dpns_acl_block *ab)
+{
+	struct dpns_acl_table *t = &ab->acl->table[ab->egress];
+
+	mutex_lock(&ab->acl->lock);
+	if (t->port_block[ab->port] == ab->block) {
+		t->port_block[ab->port] = NULL;
+		dpns_acl_lookups(ab->acl, ab->egress);
+	}
+	mutex_unlock(&ab->acl->lock);
+}
+
 /* the filters of a block that goes away without destroying them */
 static void dpns_acl_block_release(void *cb_priv)
 {
 	struct dpns_acl_block *ab = cb_priv;
 	struct dpns_acl_table *t = &ab->acl->table[ab->egress];
 	struct dpns_acl_rule *rule, *tmp;
-	bool changed = false;
-	u32 port;
 
+	dpns_acl_unbind(ab);
 	mutex_lock(&ab->acl->lock);
-	list_for_each_entry_safe(rule, tmp, &t->rules, node) {
-		port = dpns_field_get(rule->key, ab->egress ? ACL_OVPORT_OFS :
-				      ACL_IVPORT_OFS, ACL_IVPORT_LEN);
-		if (port != ab->port)
-			continue;
-		list_del(&rule->node);
-		t->count--;
-		dpns_acl_spl_put(ab->acl, rule);
-		kfree(rule);
-		changed = true;
-	}
-	if (changed)
-		dpns_acl_sync(ab->acl, t);
+	list_for_each_entry_safe(rule, tmp, &t->rules, node)
+		if (rule->block == ab->block)
+			dpns_acl_remove(ab, t, rule);
+	dpns_acl_sync(ab->acl, t, NULL);
 	mutex_unlock(&ab->acl->lock);
 	kfree(ab);
 }
@@ -732,8 +869,9 @@ static int dpns_acl_setup_block(struct dpns_acl *acl, struct net_device *dev,
 	struct dpns_acl_block *ab;
 	int port = dpns_port_id(dev);
 	bool egress;
+	int ret;
 
-	if (port < 0 || f->block_shared)
+	if (port < 0)
 		return -EOPNOTSUPP;
 	if (f->binder_type == FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
 		egress = false;
@@ -749,12 +887,19 @@ static int dpns_acl_setup_block(struct dpns_acl *acl, struct net_device *dev,
 		if (!ab)
 			return -ENOMEM;
 		ab->acl = acl;
+		ab->block = f->block;
 		ab->port = port;
 		ab->egress = egress;
+		ret = dpns_acl_bind(ab, f->extack);
+		if (ret) {
+			kfree(ab);
+			return ret;
+		}
 		block_cb = flow_indr_block_cb_alloc(dpns_acl_cb, ab, ab,
 						    dpns_acl_block_release, f,
 						    dev, sch, data, acl, cleanup);
 		if (IS_ERR(block_cb)) {
+			dpns_acl_unbind(ab);
 			kfree(ab);
 			return PTR_ERR(block_cb);
 		}
@@ -766,6 +911,7 @@ static int dpns_acl_setup_block(struct dpns_acl *acl, struct net_device *dev,
 			ab = block_cb->cb_priv;
 			if (block_cb->cb == dpns_acl_cb && ab->port == port &&
 			    ab->egress == egress) {
+				dpns_acl_unbind(ab);
 				flow_indr_block_cb_remove(block_cb, f);
 				list_del(&block_cb->driver_list);
 				return 0;
@@ -790,19 +936,19 @@ static int dpns_acl_setup_indr(struct net_device *dev, struct Qdisc *sch,
 
 static void dpns_acl_hw_init(struct dpns_priv *priv)
 {
-	/* mode 7 keys for both IP versions, all ports */
+	/* mode 7 keys for both IP versions, no lookups before there is a block */
 	dpns_rmw(priv, NPU_IACL_MPP_CFG0, IACL_V6_MODE | IACL_V4_MODE,
 		 IACL_IPV6_EN | IACL_IPV4_EN |
 		 FIELD_PREP(IACL_V6_MODE, DPNS_ACL_MODE7) |
 		 FIELD_PREP(IACL_V4_MODE, DPNS_ACL_MODE7));
-	dpns_rmw(priv, NPU_IACL_MPP_CFG1, 0, IACL_IVPORTS);
+	dpns_rmw(priv, NPU_IACL_MPP_CFG1, IACL_IVPORTS, 0);
 	dpns_w32(priv, NPU_IACL_MPP_CFG2, IACL_SPL_DROP_EN);
 	dpns_rmw(priv, NPU_EACL_MPP_CFG0, EACL_V6_MODE | EACL_V4_MODE,
 		 EACL_IPV6_EN | EACL_IPV4_EN |
 		 FIELD_PREP(EACL_V6_MODE, DPNS_ACL_MODE7) |
 		 FIELD_PREP(EACL_V4_MODE, DPNS_ACL_MODE7));
 	dpns_w32(priv, NPU_EACL_MPP_CFG1, EACL_SPL_DROP_EN | EACL_IVPORTS);
-	dpns_w32(priv, NPU_EACL_MPP_CFG2, EACL_OVPORTS);
+	dpns_w32(priv, NPU_EACL_MPP_CFG2, 0);
 	/* the words of enum ACL_WORD_*, two bytes each */
 	dpns_w32(priv, NPU_PKT_OFFSET_CFG(0), PKT_WORDS_EN |
 		 FIELD_PREP(PKT_WORD0, PKT_WORD_OFS(12)) |
@@ -873,6 +1019,8 @@ int dpns_acl_init(struct dpns_priv *priv)
 		INIT_LIST_HEAD(&acl->table[i].rules);
 	acl->table[0].block = TCAM_IACL;
 	acl->table[1].block = TCAM_EACL;
+	acl->table[0].port_ofs = ACL_IVPORT_OFS;
+	acl->table[1].port_ofs = ACL_OVPORT_OFS;
 	priv->acl = acl;
 
 	dpns_acl_hw_init(priv);
