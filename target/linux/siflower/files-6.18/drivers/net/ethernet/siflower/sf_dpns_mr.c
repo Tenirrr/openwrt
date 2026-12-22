@@ -406,7 +406,7 @@ static int dpns_mr_in_port_get(struct dpns_mr *mr, unsigned int port)
 	int ret = 0;
 
 	if (!mr->in_refs[port])
-		ret = dpns_se_port_unknown_src(mr->priv, port, true);
+		ret = dpns_se_port_src_fwd_get(mr->priv, port);
 	if (!ret)
 		mr->in_refs[port]++;
 
@@ -416,7 +416,7 @@ static int dpns_mr_in_port_get(struct dpns_mr *mr, unsigned int port)
 static void dpns_mr_in_port_put(struct dpns_mr *mr, unsigned int port)
 {
 	if (!--mr->in_refs[port])
-		dpns_se_port_unknown_src(mr->priv, port, false);
+		dpns_se_port_src_fwd_put(mr->priv, port);
 }
 
 static void dpns_mr_unoffload(struct dpns_mr *mr, struct dpns_mroute *r)

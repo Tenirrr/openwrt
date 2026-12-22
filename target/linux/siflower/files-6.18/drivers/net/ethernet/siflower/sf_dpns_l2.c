@@ -527,6 +527,18 @@ static u32 dpns_vlan_mc(const struct dpns_vlan *vlan)
 	return ports;
 }
 
+/* the port whose 802.1ad QinQ has the inner VLAN @vid, or -1 */
+static int dpns_vlan_ad_port(const struct dpns_l2 *l2, u16 vid)
+{
+	int p;
+
+	for (p = 0; p < DPNS_VLAN_PORTS; p++)
+		if (l2->qinq[p].refs && l2->qinq[p].ad && l2->qinq[p].cvid == vid)
+			return p;
+
+	return -1;
+}
+
 /* write VLAN entry @index of both lookup tables, cleared without members */
 static int dpns_vlan_write(struct dpns_priv *priv, unsigned int index)
 {
@@ -547,6 +559,12 @@ static int dpns_vlan_write(struct dpns_priv *priv, unsigned int index)
 
 		/* tagged on the member ports, except bridge ports sending untagged */
 		DPNS_SET(elkp, EVLKP_VALID, 1);
+		/*
+		 * the outer TPID is that of the VLAN before the egress
+		 * translation: the inner VLAN of QinQ
+		 */
+		if (dpns_vlan_ad_port(priv->l2, vlan->vid) >= 0)
+			DPNS_SET(elkp, EVLKP_TPID_IDX, DPNS_TPID_IDX_8021AD);
 		DPNS_SET(elkp, EVLKP_STP, GENMASK(EVLKP_STP_LEN - 1, 0));
 		DPNS_SET(elkp, EVLKP_UNTAGGED, vlan->untagged & ports);
 		DPNS_SET(elkp, EVLKP_PORTS, ports | dpns_vlan_mc(vlan));
@@ -635,6 +653,12 @@ int dpns_vlan_get(struct dpns_priv *priv, u16 vid, unsigned int port)
 			goto out;
 		i = free;
 		l2->vlan[i].vid = vid;
+	}
+	/* other ports would send the tag of the inner VLAN of 802.1ad as 802.1ad */
+	ret = dpns_vlan_ad_port(l2, vid);
+	if (ret >= 0 && ret != port) {
+		ret = -EBUSY;
+		goto out;
 	}
 	ret = dpns_vlan_port_ref(priv, i, port);
 out:
@@ -740,35 +764,62 @@ int dpns_vlan_mc_ports(struct dpns_priv *priv, u16 vid, u32 add, u32 del)
 	return ret;
 }
 
-/*
- * Add the outer tag @svid to routed packets leaving @port with the tag @cvid.
- * The translation table has one entry per port: one QinQ pair per port.
- */
-int dpns_qinq_get(struct dpns_priv *priv, unsigned int port, u16 svid,
-		  u16 cvid)
+/* rewrite the VLAN entry of @vid, if there is one, with the lock held */
+static void dpns_vlan_rewrite(struct dpns_priv *priv, u16 vid)
 {
 	struct dpns_l2 *l2 = priv->l2;
-	int ret = 0;
+	int i;
+
+	for (i = 1; i < DPNS_VLAN_ENTRIES; i++)
+		if (l2->vlan[i].vid == vid && dpns_vlan_ports(&l2->vlan[i]))
+			dpns_vlan_write(priv, i);
+}
+
+/*
+ * Add the outer tag @svid to routed packets leaving @port with the tag @cvid,
+ * an 802.1ad tag with @ad. The translation table has one entry per port: one
+ * QinQ pair per port. The TPID of the outer tag comes from the VLAN entry of
+ * @cvid, which must then have no other member port.
+ */
+int dpns_qinq_get(struct dpns_priv *priv, unsigned int port, u16 svid,
+		  u16 cvid, bool ad)
+{
+	struct dpns_l2 *l2 = priv->l2;
+	int i, p, ret = 0;
 
 	if (port >= DPNS_VLAN_PORTS)
 		return -EINVAL;
 
 	mutex_lock(&l2->lock);
 	if (l2->qinq[port].refs) {
-		if (l2->qinq[port].svid != svid || l2->qinq[port].cvid != cvid)
+		if (l2->qinq[port].svid != svid || l2->qinq[port].cvid != cvid ||
+		    l2->qinq[port].ad != ad)
 			ret = -EBUSY;
 		else
 			l2->qinq[port].refs++;
 		goto out;
 	}
+	for (i = 1; ad && i < DPNS_VLAN_ENTRIES; i++) {
+		if (l2->vlan[i].vid != cvid)
+			continue;
+		for (p = 0; p < DPNS_VLAN_PORTS; p++)
+			if (p != port && (l2->vlan[i].refs[p] ||
+					  l2->vlan[i].mc_refs[p]))
+				ret = -EBUSY;
+	}
+	if (ret)
+		goto out;
 
 	l2->qinq[port].svid = svid;
 	l2->qinq[port].cvid = cvid;
+	l2->qinq[port].ad = ad;
 	l2->qinq[port].refs = 1;
 	ret = dpns_l2_port_xlt(priv, port);
 	if (ret) {
 		l2->qinq[port].refs = 0;
 		dpns_l2_port_xlt(priv, port);
+	} else if (ad) {
+		dpns_vlan_rewrite(priv, cvid);
 	}
 out:
 	mutex_unlock(&l2->lock);
@@ -783,8 +834,11 @@ void dpns_qinq_put(struct dpns_priv *priv, unsigned int port)
 		return;
 
 	mutex_lock(&l2->lock);
-	if (!WARN_ON(!l2->qinq[port].refs) && !--l2->qinq[port].refs)
+	if (!WARN_ON(!l2->qinq[port].refs) && !--l2->qinq[port].refs) {
 		dpns_l2_port_xlt(priv, port);
+		if (l2->qinq[port].ad)
+			dpns_vlan_rewrite(priv, l2->qinq[port].cvid);
+	}
 	mutex_unlock(&l2->lock);
 }
 

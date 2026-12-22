@@ -103,6 +103,8 @@ struct dpns_priv;
 #define DPNS_EVLKP_WORDS		3
 #define EVLKP_VALID_OFS			0
 #define EVLKP_VALID_LEN			1
+#define EVLKP_TPID_IDX_OFS		1	/* outer TPID table entry */
+#define EVLKP_TPID_IDX_LEN		3
 #define EVLKP_STP_OFS			4
 #define EVLKP_STP_LEN			20
 #define EVLKP_UNTAGGED_OFS		24
@@ -167,10 +169,14 @@ struct dpns_l2 {
 	struct dpns_vlan vlan[DPNS_VLAN_ENTRIES];
 	/* VLAN entries per port: tagged ports get the tag of the interface */
 	unsigned int port_vlans[DPNS_VLAN_PORTS];
-	/* the one QinQ pair of a port: outer tag @svid added in front of @cvid */
+	/*
+	 * the one QinQ pair of a port: outer tag @svid added in front of @cvid,
+	 * 802.1ad with @ad
+	 */
 	struct {
 		u16 svid;
 		u16 cvid;
+		bool ad;
 		unsigned int refs;
 	} qinq[DPNS_VLAN_PORTS];
 };
@@ -196,7 +202,7 @@ int dpns_vlan_untagged(struct dpns_priv *priv, u16 vid, unsigned int port,
 		       bool untagged);
 int dpns_vlan_mc_ports(struct dpns_priv *priv, u16 vid, u32 add, u32 del);
 int dpns_qinq_get(struct dpns_priv *priv, unsigned int port, u16 svid,
-		  u16 cvid);
+		  u16 cvid, bool ad);
 void dpns_qinq_put(struct dpns_priv *priv, unsigned int port);
 u16 dpns_crc16(const void *buf, size_t len, unsigned int poly);
 

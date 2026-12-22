@@ -110,6 +110,9 @@ struct dpns_nat_half {
 	u16 in_svid;
 	u16 out_vid;
 	u16 out_svid;
+	/* the outer tag is 802.1ad */
+	bool in_ad;
+	bool out_ad;
 };
 
 struct dpns_nat_entry {
@@ -806,6 +809,8 @@ static void dpns_nat_half_release(struct dpns_priv *priv,
 		dpns_vlan_put(priv, h->in_vid, h->in_port);
 	if (h->in_svid)
 		dpns_vlan_put(priv, h->in_svid, h->in_port);
+	if (h->in_ad)
+		dpns_se_port_src_fwd_put(priv, h->in_port);
 	if (h->out_vid)
 		dpns_vlan_put(priv, h->out_vid, h->oport);
 	if (h->out_svid) {
@@ -834,6 +839,8 @@ struct dpns_nat_rule {
 	u16 in_svid;
 	u16 out_vid;
 	u16 out_svid;
+	bool in_ad;		/* the outer tag is 802.1ad */
+	bool out_ad;
 	int pppoe_sid;		/* PPPoE session added on egress */
 };
 
@@ -893,17 +900,23 @@ static int dpns_nat_parse(struct flow_cls_offload *f, struct dpns_nat_rule *r)
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_CONTROL))
 		return -EOPNOTSUPP;
 
-	/* up to two 802.1Q tags, the outer one in the VLAN key */
+	/*
+	 * up to two 802.1Q tags, the outer one in the VLAN key; an outer tag
+	 * in front of an 802.1Q one can be 802.1ad
+	 */
 	r->in_vid = 0;
 	r->in_svid = 0;
+	r->in_ad = false;
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN)) {
 		struct flow_match_vlan vlan;
 
 		flow_rule_match_vlan(rule, &vlan);
-		if (vlan.key->vlan_tpid != htons(ETH_P_8021Q) ||
+		if ((vlan.key->vlan_tpid != htons(ETH_P_8021Q) &&
+		     vlan.key->vlan_tpid != htons(ETH_P_8021AD)) ||
 		    !vlan.key->vlan_id)
 			return -EOPNOTSUPP;
 		r->in_vid = vlan.key->vlan_id;
+		r->in_ad = vlan.key->vlan_tpid == htons(ETH_P_8021AD);
 	}
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN)) {
 		struct flow_match_vlan vlan;
@@ -915,6 +928,8 @@ static int dpns_nat_parse(struct flow_cls_offload *f, struct dpns_nat_rule *r)
 		r->in_svid = r->in_vid;
 		r->in_vid = vlan.key->vlan_id;
 	}
+	if (r->in_ad && !r->in_svid)
+		return -EOPNOTSUPP;
 
 	flow_rule_match_basic(rule, &basic);
 	if (basic.key->ip_proto != IPPROTO_TCP &&
@@ -954,6 +969,7 @@ static int dpns_nat_parse(struct flow_cls_offload *f, struct dpns_nat_rule *r)
 
 	r->out = NULL;
 	r->pppoe_sid = DPNS_NO_PPPOE;
+	r->out_ad = false;
 	flow_action_for_each(i, act, &rule->action) {
 		switch (act->id) {
 		case FLOW_ACTION_MANGLE:
@@ -983,10 +999,13 @@ static int dpns_nat_parse(struct flow_cls_offload *f, struct dpns_nat_rule *r)
 			pops++;
 			break;
 		case FLOW_ACTION_VLAN_PUSH:
-			/* outer tag first */
-			if (pushes == ARRAY_SIZE(push) ||
-			    act->vlan.proto != htons(ETH_P_8021Q) || !act->vlan.vid)
+			/* outer tag first, which can be 802.1ad */
+			if (pushes == ARRAY_SIZE(push) || !act->vlan.vid ||
+			    (act->vlan.proto != htons(ETH_P_8021Q) &&
+			     (pushes || act->vlan.proto != htons(ETH_P_8021AD))))
 				return -EOPNOTSUPP;
+			if (!pushes)
+				r->out_ad = act->vlan.proto == htons(ETH_P_8021AD);
 			push[pushes++] = act->vlan.vid;
 			break;
 		case FLOW_ACTION_PPPOE_PUSH:
@@ -1006,6 +1025,8 @@ static int dpns_nat_parse(struct flow_cls_offload *f, struct dpns_nat_rule *r)
 		return -EOPNOTSUPP;
 	r->out_vid = pushes ? push[pushes - 1] : 0;
 	r->out_svid = pushes == 2 ? push[0] : 0;
+	if (r->out_ad && !r->out_svid)
+		return -EOPNOTSUPP;
 
 	src = ip.saddr != V4(saddr) || l4[0] != ports.key->src;
 	dst = ip.daddr != V4(daddr) || l4[1] != ports.key->dst;
@@ -1150,12 +1171,14 @@ static int dpns_nat_half_resources(struct dpns_priv *priv,
 		ret = dpns_vlan_get(priv, r->out_svid, h->oport);
 		if (ret)
 			return ret;
-		ret = dpns_qinq_get(priv, h->oport, r->out_svid, r->out_vid);
+		ret = dpns_qinq_get(priv, h->oport, r->out_svid, r->out_vid,
+				    r->out_ad);
 		if (ret) {
 			dpns_vlan_put(priv, r->out_svid, h->oport);
 			return ret;
 		}
 		h->out_svid = r->out_svid;
+		h->out_ad = r->out_ad;
 	}
 	if (r->in_vid) {
 		if (r->in_port < 0)
@@ -1172,12 +1195,26 @@ static int dpns_nat_half_resources(struct dpns_priv *priv,
 			return ret;
 		h->in_svid = r->in_svid;
 	}
+	/*
+	 * The NPU does not find the source address of a packet with an 802.1ad
+	 * tag in the MAC table: let such packets on without it.
+	 */
+	if (r->in_ad) {
+		ret = dpns_se_port_src_fwd_get(priv, r->in_port);
+		if (ret)
+			return ret;
+		h->in_ad = true;
+	}
 
-	/* DNAT packets are recognized by the port and VLAN they arrive at */
+	/*
+	 * DNAT packets are recognized by the port and VLAN they arrive at: the
+	 * inner VLAN of two 802.1Q tags, the outer one after an 802.1ad tag
+	 */
 	if (r->dir == DPNS_DNAT) {
 		if (r->in_port < 0)
 			return -EOPNOTSUPP;
-		ret = dpns_nat_wan_get(priv, r->in_port, r->in_vid);
+		ret = dpns_nat_wan_get(priv, r->in_port,
+				       r->in_ad ? r->in_svid : r->in_vid);
 		if (ret < 0)
 			return ret;
 		h->wan = ret;
@@ -1662,8 +1699,9 @@ void dpns_nat_show(struct dpns_priv *priv, struct seq_file *s)
 		if (e->spl_off)
 			seq_puts(s, " limits-off");
 		if (h->in_vid || h->out_vid)
-			seq_printf(s, " vlan %u.%u/%u.%u", h->in_svid, h->in_vid,
-				   h->out_svid, h->out_vid);
+			seq_printf(s, " vlan %u.%u/%u.%u%s", h->in_svid, h->in_vid,
+				   h->out_svid, h->out_vid,
+				   h->in_ad || h->out_ad ? " 802.1ad" : "");
 		seq_puts(s, h->active ? "\n" : " waiting\n");
 	}
 	rhashtable_walk_stop(&iter);

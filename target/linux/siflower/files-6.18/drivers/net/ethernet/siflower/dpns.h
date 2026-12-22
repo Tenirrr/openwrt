@@ -97,6 +97,9 @@ struct dpns_priv {
 	spinlock_t table_lock;
 	/* serializes the TCAM access window */
 	struct mutex tcam_lock;
+	/* users of ports that forward packets from unknown source addresses */
+	struct mutex src_fwd_lock;
+	unsigned int src_fwd_refs[DPNS_PHYS_PORTS];
 
 	/* counters accumulated from the clear-on-read MIB registers */
 	struct mutex mib_lock;
@@ -139,8 +142,12 @@ int dpns_se_port_l2_allow(struct dpns_priv *priv, unsigned int port, u32 ports);
 int dpns_se_port_pvid(struct dpns_priv *priv, unsigned int port, u16 pvid);
 int dpns_se_port_qinq(struct dpns_priv *priv, unsigned int port, u16 svid,
 		      u16 cvid);
+/* egress outer TPID table entry of 802.1ad */
+#define DPNS_TPID_IDX_8021AD		7
 int dpns_se_port_unknown_src(struct dpns_priv *priv, unsigned int port,
 			     bool forward);
+int dpns_se_port_src_fwd_get(struct dpns_priv *priv, unsigned int port);
+void dpns_se_port_src_fwd_put(struct dpns_priv *priv, unsigned int port);
 int dpns_tmu_init(struct dpns_priv *priv);
 int dpns_tmu_setup_tc(void *npu, struct net_device *dev,
 		      enum tc_setup_type type, void *type_data);

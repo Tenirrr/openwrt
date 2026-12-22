@@ -240,6 +240,38 @@ int dpns_se_port_unknown_src(struct dpns_priv *priv, unsigned int port,
 	return dpns_table_write(priv, DPNS_TABLE_IVLAN_IPORT, port, &iport, 1);
 }
 
+/*
+ * Reference counted dpns_se_port_unknown_src(): multicast routes from @port,
+ * and 802.1ad QinQ connections, need packets from unknown sources forwarded.
+ */
+int dpns_se_port_src_fwd_get(struct dpns_priv *priv, unsigned int port)
+{
+	int ret = 0;
+
+	if (port >= DPNS_PHYS_PORTS)
+		return -EINVAL;
+
+	mutex_lock(&priv->src_fwd_lock);
+	if (!priv->src_fwd_refs[port])
+		ret = dpns_se_port_unknown_src(priv, port, true);
+	if (!ret)
+		priv->src_fwd_refs[port]++;
+	mutex_unlock(&priv->src_fwd_lock);
+
+	return ret;
+}
+
+void dpns_se_port_src_fwd_put(struct dpns_priv *priv, unsigned int port)
+{
+	if (port >= DPNS_PHYS_PORTS)
+		return;
+
+	mutex_lock(&priv->src_fwd_lock);
+	if (!WARN_ON(!priv->src_fwd_refs[port]) && !--priv->src_fwd_refs[port])
+		dpns_se_port_unknown_src(priv, port, false);
+	mutex_unlock(&priv->src_fwd_lock);
+}
+
 static int dpns_se_init_tables(struct dpns_priv *priv)
 {
 	u32 tpid = ETH_P_8021Q, ptpid = ETH_P_8021Q << 16 | ETH_P_8021Q;
@@ -257,6 +289,17 @@ static int dpns_se_init_tables(struct dpns_priv *priv)
 	}
 	if (ret)
 		return ret;
+
+	/*
+	 * The outer TPID of a packet comes from the TPID index of its egress
+	 * VLAN entry: 0, 802.1Q, for all but the inner VLANs of 802.1ad QinQ
+	 */
+	tpid = ETH_P_8021AD;
+	ret = dpns_table_write(priv, DPNS_TABLE_EVLAN_OTPID, DPNS_TPID_IDX_8021AD,
+			       &tpid, 1);
+	if (ret)
+		return ret;
+	dpns_rmw(priv, NPU_EVLAN_LKP_CFG, 0, EVLAN_LKP_TPID_SEL);
 
 	act = evlan_act_entry(EVACT_REPLACE_XLT, EVACT_REPLACE_XLT, EVACT_NONE,
 			      EVACT_NONE);

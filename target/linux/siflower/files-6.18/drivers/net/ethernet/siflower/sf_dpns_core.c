@@ -100,6 +100,9 @@ static int dpns_probe(struct platform_device *pdev)
 	ret = devm_mutex_init(dev, &priv->tcam_lock);
 	if (ret)
 		return ret;
+	ret = devm_mutex_init(dev, &priv->src_fwd_lock);
+	if (ret)
+		return ret;
 	ret = devm_mutex_init(dev, &priv->mib_lock);
 	if (ret)
 		return ret;
