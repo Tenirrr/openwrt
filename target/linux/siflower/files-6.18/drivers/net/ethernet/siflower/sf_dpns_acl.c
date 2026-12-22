@@ -138,6 +138,8 @@ enum {
 /* policy */
 #define ACL_ACT_PASS			0
 #define ACL_ACT_DROP			1
+#define ACL_ACT_REDIRECT		3	/* to the port in pkt_ctrl */
+#define ACL_ACT_MIRROR			6	/* a copy as it leaves, to the port */
 #define ACL_ACT_SPL			7	/* pass within the rate limiter */
 /*
  * pkt_ctrl of pass: a priority, used as the TMU queue of the packet and/or
@@ -148,6 +150,8 @@ enum {
 #define ACL_CTRL_PRIO_EN		BIT(9)
 /* pkt_ctrl of the rate limiter policy: its index */
 #define ACL_CTRL_SPL			GENMASK(4, 0)
+/* pkt_ctrl of redirect and mirror: the port */
+#define ACL_CTRL_PORT			GENMASK(4, 0)
 
 struct dpns_acl_rule {
 	struct list_head node;
@@ -665,13 +669,13 @@ unsupported:
 }
 
 static int dpns_acl_parse_action(struct flow_cls_offload *f,
-				 struct dpns_acl_rule *rule,
+				 struct dpns_acl_rule *rule, bool egress,
 				 struct netlink_ext_ack *extack)
 {
 	struct flow_rule *fr = flow_cls_offload_flow_rule(f);
 	const struct flow_action_entry *act;
 	u32 policy = ACL_ACT_PASS, ctrl = 0;
-	int i, ret, prio = -1, class = -1;
+	int i, ret, prio = -1, class = -1, port = -1;
 	u16 n_proto = 0;
 
 	if (flow_rule_match_key(fr, FLOW_DISSECTOR_KEY_BASIC)) {
@@ -685,13 +689,26 @@ static int dpns_acl_parse_action(struct flow_cls_offload *f,
 		return -EOPNOTSUPP;
 
 	/*
-	 * The TCAM can also send packets to the host, redirect and mirror
-	 * them, but only packets the NPU forwards itself: the packets it
-	 * hands to the host (the first ones of every connection) are lost.
-	 * These actions stay in software.
+	 * An ingress filter can redirect packets to another Ethernet port as
+	 * they came in, also those that would go to the host, as in tc. Its
+	 * mirror copies only the packets the NPU forwards itself, as they
+	 * leave (after NAT, for example), and only if they leave through
+	 * another port; the host mirrors the packets it gets in software, so
+	 * every packet is copied once. Sending packets to the host ("trap")
+	 * makes no sense without skip_sw, which these filters can not have.
 	 */
 	flow_action_for_each(i, act, &fr->action) {
 		switch (act->id) {
+		case FLOW_ACTION_REDIRECT:
+		case FLOW_ACTION_MIRRED:
+			port = dpns_port_id(act->dev);
+			if (egress || port < 0 || fr->action.num_entries != 1) {
+				NL_SET_ERR_MSG_MOD(extack, "Redirect and mirror: only action of an ingress filter, to an Ethernet port of the SoC");
+				return -EOPNOTSUPP;
+			}
+			policy = act->id == FLOW_ACTION_REDIRECT ? ACL_ACT_REDIRECT :
+								  ACL_ACT_MIRROR;
+			break;
 		case FLOW_ACTION_ACCEPT:
 			break;
 		case FLOW_ACTION_DROP:
@@ -746,6 +763,8 @@ static int dpns_acl_parse_action(struct flow_cls_offload *f,
 		NL_SET_ERR_MSG_MOD(extack, "Priority and DSCP only for passed packets");
 		return -EOPNOTSUPP;
 	}
+	if (port >= 0)
+		ctrl = FIELD_PREP(ACL_CTRL_PORT, port);
 
 	DPNS_SET(rule->key, ACL_POLICY, policy);
 	DPNS_SET(rule->key, ACL_PKT_CTRL, ctrl);
@@ -989,7 +1008,7 @@ static int dpns_acl_replace(struct dpns_acl_block *ab,
 	} else {
 		ret = dpns_acl_parse_match(f, rule, ab->egress, extack);
 		if (!ret)
-			ret = dpns_acl_parse_action(f, rule, extack);
+			ret = dpns_acl_parse_action(f, rule, ab->egress, extack);
 		if (!ret)
 			ret = dpns_acl_spl_get(ab->acl, rule, extack);
 	}
