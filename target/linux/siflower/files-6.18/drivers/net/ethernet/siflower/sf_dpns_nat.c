@@ -24,6 +24,16 @@
  * Entries go to the internal NAPT table (8190 entries) and, once it is full,
  * to the external tables in DDR (24576 more). Up to 512 entries get a
  * hardware counter pair; the others only report activity.
+ *
+ * An entry can also have a pair of byte rate limiters, one per direction
+ * (SNAT: index 2n, DNAT: 2n + 1), that drop what exceeds them: this is how
+ * the tc filters that police by bytes (see sf_dpns_acl.c) limit offloaded
+ * connections. All connections a filter matches share its limiter, so each
+ * filter has one limiter, which fixes its pair: a connection that needs a
+ * pair no other one has, with a limit that is already in another pair,
+ * stays in software, where tc applies the filters exactly. When the filters
+ * change, the connections get the limits they now need, or leave the
+ * hardware until they can have them.
  */
 #include <linux/bitfield.h>
 #include <linux/clk.h>
@@ -93,7 +103,8 @@ struct dpns_nat_half {
 	s8 intf;
 	s8 wan;			/* WAN table entry of the ingress (DNAT) */
 	u8 oport;
-	s8 in_port;
+	s8 in_port;		/* negative: not one of our ports */
+	bool pppoe;		/* adds a PPPoE header */
 	/* VLANs of the ingress and egress, 0 = untagged; svid: QinQ outer */
 	u16 in_vid;
 	u16 in_svid;
@@ -107,6 +118,10 @@ struct dpns_nat_entry {
 	u16 nat_id;		/* internal: row << 1 | entry of the row */
 	bool ext;		/* in the external (DDR) tables */
 	s16 mib;		/* counter pair, or -1 */
+	s16 spl;		/* rate limiter pair, or -1 */
+	/* out of the hardware: needs limits that it cannot have */
+	bool spl_off;
+	struct list_head spl_node;
 	u8 rt_ip;		/* router IP RAM index */
 	struct dpns_nat_half half[2];
 };
@@ -145,6 +160,12 @@ struct dpns_nat {
 		unsigned int refs;
 	} wan[DPNS_NAT_WAN4_NUM];
 	unsigned int halves_active;
+	/* byte rate limiter pairs: the filters (0: no limit) of each direction */
+	struct {
+		unsigned long id[2];
+		u64 rate[2];
+		unsigned int refs;
+	} spl[DPNS_NAT_SPL_PAIRS];
 };
 
 static const struct rhashtable_params dpns_nat_entry_params = {
@@ -314,6 +335,10 @@ static void dpns_nat_ddr_write(struct dpns_priv *priv,
 		DPNS_SET(data, ENAPT4_STAT_EN, 1);
 		DPNS_SET(data, ENAPT4_STAT_INDEX, e->mib);
 	}
+	if (e->spl >= 0) {
+		DPNS_SET(data, ENAPT4_SPL_EN, 1);
+		DPNS_SET(data, ENAPT4_SPL_INDEX, 2 * e->spl);
+	}
 	DPNS_SET(data, ENAPT4_NAT_ID, e->nat_id);
 	DPNS_SET(data, ENAPT4_OPORT, h->oport);
 	DPNS_SET(data, ENAPT4_DUMMY, GENMASK(ENAPT4_DUMMY_LEN - 1, 0));
@@ -362,6 +387,10 @@ static int dpns_nat_entry6_write(struct dpns_priv *priv,
 			dpns_field_set(data, NAPT6_STAT_EN_OFS, 1, 1);
 			dpns_field_set(data, NAPT6_STAT_INDEX_OFS, 9, e->mib);
 		}
+		if (e->spl >= 0) {
+			dpns_field_set(data, NAPT6_SPL_EN_OFS, 1, 1);
+			dpns_field_set(data, NAPT6_SPL_INDEX_OFS, 8, 2 * e->spl);
+		}
 		dpns_field_set(data, NAPT6_SOPORT_OFS, 5, h->oport);
 		dpns_field_set(data, NAPT6_V6_OFS, 1, 1);
 	}
@@ -392,6 +421,10 @@ static int dpns_nat_entry_write(struct dpns_priv *priv,
 		if (e->mib >= 0) {
 			DPNS_SET(data, NAPT4_STAT_EN, 1);
 			DPNS_SET(data, NAPT4_STAT_INDEX, e->mib);
+		}
+		if (e->spl >= 0) {
+			DPNS_SET(data, NAPT4_SPL_EN, 1);
+			DPNS_SET(data, NAPT4_SPL_INDEX, 2 * e->spl);
 		}
 	}
 	if (s->active) {
@@ -517,6 +550,152 @@ static void dpns_nat_mib_clear(struct dpns_priv *priv, unsigned int pair)
 	mutex_unlock(&priv->mib_lock);
 }
 
+static void dpns_nat_spl_put(struct dpns_nat *nat, int pair)
+{
+	if (pair >= 0 && !--nat->spl[pair].refs)
+		memset(&nat->spl[pair], 0, sizeof(nat->spl[pair]));
+}
+
+static u32 dpns_nat_spl_credit(const struct dpns_flow_limit *lim)
+{
+	return lim->id ? DIV_ROUND_UP_ULL(lim->rate, DPNS_NAT_SPL_UNIT) :
+			 DPNS_NAT_SPL_MAX;
+}
+
+/*
+ * Take the limiter pair for the limits @lim of the SNAT and DNAT directions
+ * (only SNAT with @one_dir): -ENOENT for no limit, -EBUSY when a limit is in
+ * another pair.
+ */
+static int dpns_nat_spl_get(struct dpns_priv *priv,
+			    const struct dpns_flow_limit *lim, bool one_dir)
+{
+	struct dpns_nat *nat = priv->nat;
+	int i, free = -1, ret;
+	unsigned int dir;
+	u32 credit;
+
+	if (!lim[DPNS_SNAT].id && (one_dir || !lim[DPNS_DNAT].id))
+		return -ENOENT;
+
+	for (i = 0; i < DPNS_NAT_SPL_PAIRS; i++) {
+		if (!nat->spl[i].refs) {
+			if (free < 0)
+				free = i;
+			continue;
+		}
+		if (nat->spl[i].id[DPNS_SNAT] == lim[DPNS_SNAT].id &&
+		    (one_dir || nat->spl[i].id[DPNS_DNAT] == lim[DPNS_DNAT].id)) {
+			nat->spl[i].refs++;
+			return i;
+		}
+	}
+	for (i = 0; i < DPNS_NAT_SPL_PAIRS; i++)
+		for (dir = 0; dir < 2; dir++)
+			if (nat->spl[i].refs && nat->spl[i].id[dir] &&
+			    (nat->spl[i].id[dir] == lim[DPNS_SNAT].id ||
+			     (!one_dir &&
+			      nat->spl[i].id[dir] == lim[DPNS_DNAT].id)))
+				return -EBUSY;
+	if (free < 0)
+		return -ENOSPC;
+
+	for (dir = 0; dir < 2; dir++) {
+		credit = one_dir && dir == DPNS_DNAT ? DPNS_NAT_SPL_MAX :
+			 dpns_nat_spl_credit(&lim[dir]);
+		ret = dpns_nat_write(priv, DPNS_NAT_SPEEDLIMIT, 2 * free + dir,
+				     &credit, 1);
+		if (ret)
+			return ret;
+	}
+	for (dir = 0; dir < 2; dir++) {
+		nat->spl[free].id[dir] = one_dir && dir == DPNS_DNAT ? 0 : lim[dir].id;
+		nat->spl[free].rate[dir] = lim[dir].rate;
+	}
+	nat->spl[free].refs = 1;
+
+	return free;
+}
+
+/* @dir of @e as the tc filters see it */
+static void dpns_nat_flow_dir(const struct dpns_nat_entry *e,
+			      enum dpns_nat_dir dir, struct dpns_flow_dir *d)
+{
+	const struct dpns_nat_half *h = &e->half[dir], *other = &e->half[!dir];
+	const struct dpns_nat_key *k = &e->key;
+
+	memset(d, 0, sizeof(*d));
+	d->v6 = k->flags & DPNS_KEY_V6;
+	d->proto = k->proto;
+	d->in_port = h->in_port;
+	d->out_port = h->oport;
+	/* the PPPoE session of a connection is on the same port both ways */
+	d->in_plain = !h->in_vid && !h->in_svid && !other->pppoe;
+	d->out_plain = !h->out_vid && !h->out_svid && !h->pppoe;
+	if (dir == DPNS_SNAT) {
+		d->in = (struct dpns_flow_tuple){ k->private_ip, k->public_ip,
+						  k->private_port, k->public_port };
+		d->out = (struct dpns_flow_tuple){ k->router_ip, k->public_ip,
+						   k->router_port, k->public_port };
+	} else {
+		d->in = (struct dpns_flow_tuple){ k->public_ip, k->router_ip,
+						  k->public_port, k->router_port };
+		d->out = (struct dpns_flow_tuple){ k->public_ip, k->private_ip,
+						   k->public_port, k->private_port };
+	}
+}
+
+/*
+ * Give @e the limiter pair that the filters ask for. On failure, @e keeps
+ * its limits, though maybe in another pair: rewrite it if e->spl changed.
+ */
+static int dpns_nat_spl_update(struct dpns_priv *priv, struct dpns_nat_entry *e)
+{
+	bool one_dir = e->key.flags & DPNS_KEY_LF;
+	struct dpns_flow_limit lim[2] = {}, old[2] = {};
+	struct dpns_nat *nat = priv->nat;
+	struct dpns_flow_dir d;
+	unsigned int dir;
+	int ret, pair;
+
+	for (dir = 0; dir < 2; dir++) {
+		if (!e->half[dir].ready || (one_dir && dir == DPNS_DNAT))
+			continue;
+		dpns_nat_flow_dir(e, dir, &d);
+		ret = dpns_acl_flow_limit(priv, &d, &lim[dir]);
+		if (ret)
+			return ret;
+	}
+
+	if (e->spl < 0 ? !lim[DPNS_SNAT].id && !lim[DPNS_DNAT].id :
+	    nat->spl[e->spl].id[DPNS_SNAT] == lim[DPNS_SNAT].id &&
+	    (one_dir || nat->spl[e->spl].id[DPNS_DNAT] == lim[DPNS_DNAT].id))
+		return 0;
+
+	/* our own pair must not keep the limits from moving */
+	if (e->spl >= 0) {
+		for (dir = 0; dir < 2; dir++) {
+			old[dir].id = nat->spl[e->spl].id[dir];
+			old[dir].rate = nat->spl[e->spl].rate[dir];
+		}
+	}
+	dpns_nat_spl_put(nat, e->spl);
+	pair = dpns_nat_spl_get(priv, lim, one_dir);
+	if (pair >= 0 || pair == -ENOENT) {
+		e->spl = pair >= 0 ? pair : -1;
+		return 0;
+	}
+	ret = pair;
+
+	/* back to the old limits */
+	e->spl = -1;
+	if (old[DPNS_SNAT].id || old[DPNS_DNAT].id) {
+		pair = dpns_nat_spl_get(priv, old, one_dir);
+		e->spl = pair >= 0 ? pair : -1;
+	}
+	return ret;
+}
+
 static struct dpns_nat_entry *dpns_nat_entry_get(struct dpns_priv *priv,
 						 const struct dpns_nat_key *key)
 {
@@ -555,6 +734,8 @@ static struct dpns_nat_entry *dpns_nat_entry_get(struct dpns_priv *priv,
 	e->key = *key;
 	e->nat_id = id;
 	e->ext = id >= DPNS_NAPT_ENTRIES;
+	e->spl = -1;
+	INIT_LIST_HEAD(&e->spl_node);
 	e->half[DPNS_SNAT].entry = e;
 	e->half[DPNS_DNAT].entry = e;
 
@@ -613,6 +794,7 @@ static void dpns_nat_entry_put(struct dpns_priv *priv, struct dpns_nat_entry *e)
 	}
 	if (e->mib >= 0)
 		clear_bit(e->mib, nat->mib_used);
+	dpns_nat_spl_put(nat, e->spl);
 	dpns_nat_rt_ip_put(priv, e->rt_ip);
 	kfree(e);
 }
@@ -1011,7 +1193,7 @@ static int dpns_nat_replace(struct dpns_nat_block *nb, struct flow_cls_offload *
 	struct dpns_nat_half *h, *other;
 	struct dpns_nat_entry *e;
 	struct dpns_nat_rule r;
-	int port, ret;
+	int port, ret, old_spl;
 
 	ret = dpns_nat_parse(f, &r);
 	if (ret)
@@ -1045,6 +1227,8 @@ static int dpns_nat_replace(struct dpns_nat_block *nb, struct flow_cls_offload *
 	h->block = nb;
 	INIT_LIST_HEAD(&h->flush);
 	h->oport = port;
+	h->in_port = r.in_port < 0 ? -1 : r.in_port;
+	h->pppoe = r.pppoe_sid != DPNS_NO_PPPOE;
 	h->intf = -1;
 	h->wan = -1;
 	ret = dpns_nat_half_resources(priv, h, &r);
@@ -1071,6 +1255,23 @@ static int dpns_nat_replace(struct dpns_nat_block *nb, struct flow_cls_offload *
 	 */
 	if (!(e->key.flags & DPNS_KEY_LF) && !other->ready)
 		goto out;
+
+	/* the limits of the filters that match the connection */
+	old_spl = e->spl;
+	ret = dpns_nat_spl_update(priv, e);
+	/* the other direction may be in the hardware alone */
+	if (e->spl != old_spl && other->active) {
+		if (e->ext)
+			dpns_nat_ddr_write(priv, e, !r.dir);
+		else if (ret)
+			dpns_nat_entry_write(priv, e);
+	}
+	if (ret) {
+		rhashtable_remove_fast(&nat->halves, &h->node,
+				       dpns_nat_half_params);
+		goto err_free;
+	}
+	e->spl_off = false;
 
 	ret = dpns_nat_half_add(priv, e, r.dir);
 	if (!ret && other->ready && !other->active) {
@@ -1332,6 +1533,91 @@ static int dpns_nat_setup_indr(struct net_device *dev, struct Qdisc *sch,
 	return dpns_nat_setup_ft(cb_priv, dev, sch, type_data, data, cleanup);
 }
 
+/* write the limiter pair of @e, which is in the hardware */
+static void dpns_nat_spl_write(struct dpns_priv *priv, struct dpns_nat_entry *e)
+{
+	unsigned int dir;
+
+	if (!e->ext) {
+		dpns_nat_entry_write(priv, e);
+		return;
+	}
+	for (dir = 0; dir < 2; dir++)
+		if (e->half[dir].active)
+			dpns_nat_ddr_write(priv, e, dir);
+}
+
+/* put the ready halves of @e, out for its limits, back into the hardware */
+static void dpns_nat_spl_resume(struct dpns_priv *priv, struct dpns_nat_entry *e)
+{
+	bool lf = e->key.flags & DPNS_KEY_LF;
+	unsigned int dir;
+
+	/* NAT44: both directions or none, see dpns_nat_replace() */
+	if (!lf && !(e->half[DPNS_SNAT].ready && e->half[DPNS_DNAT].ready))
+		return;
+	for (dir = 0; dir < 2; dir++) {
+		if (!e->half[dir].ready || e->half[dir].active)
+			continue;
+		if (dpns_nat_half_add(priv, e, dir)) {
+			dpns_nat_half_del(priv, e, !dir);
+			return;
+		}
+	}
+	e->spl_off = false;
+}
+
+/*
+ * The byte rate limit filters changed: give every connection the limits it
+ * needs now. One that cannot have them leaves the hardware: its packets go
+ * through the host, where the filters apply, until it can.
+ */
+void dpns_nat_limits_update(struct dpns_priv *priv)
+{
+	struct dpns_nat *nat = priv->nat;
+	struct dpns_nat_entry *e, *tmp;
+	struct rhashtable_iter iter;
+	unsigned int dir;
+	LIST_HEAD(list);
+	int old, ret;
+
+	if (!nat)
+		return;
+
+	mutex_lock(&nat->lock);
+	rhashtable_walk_enter(&nat->entries, &iter);
+	rhashtable_walk_start(&iter);
+	while ((e = rhashtable_walk_next(&iter))) {
+		/* a resize can return entries twice */
+		if (IS_ERR(e) || !list_empty(&e->spl_node))
+			continue;
+		list_add_tail(&e->spl_node, &list);
+	}
+	rhashtable_walk_stop(&iter);
+	rhashtable_walk_exit(&iter);
+
+	/* the filters take their lock: not under RCU */
+	list_for_each_entry_safe(e, tmp, &list, spl_node) {
+		list_del_init(&e->spl_node);
+		old = e->spl;
+		ret = dpns_nat_spl_update(priv, e);
+		if (ret) {
+			for (dir = 0; dir < 2; dir++) {
+				if (e->half[dir].active) {
+					dpns_nat_half_del(priv, e, dir);
+					e->spl_off = true;
+				}
+			}
+		} else if (e->spl_off) {
+			dpns_nat_spl_resume(priv, e);
+		} else if (e->spl != old &&
+			   (e->half[DPNS_SNAT].active || e->half[DPNS_DNAT].active)) {
+			dpns_nat_spl_write(priv, e);
+		}
+	}
+	mutex_unlock(&nat->lock);
+}
+
 void dpns_nat_show(struct dpns_priv *priv, struct seq_file *s)
 {
 	static const char * const dir_name[] = { "snat", "dnat" };
@@ -1368,8 +1654,13 @@ void dpns_nat_show(struct dpns_priv *priv, struct seq_file *s)
 				   be16_to_cpu(e->key.router_port),
 				   &V4(e->key.public_ip),
 				   be16_to_cpu(e->key.public_port));
-		seq_printf(s, " port %u nexthop %d intf %d mib %d%s", h->oport,
-			   h->nexthop, h->intf, e->mib, e->ext ? " ddr" : "");
+		seq_printf(s, " port %u nexthop %d intf %d mib %d%s in %d", h->oport,
+			   h->nexthop, h->intf, e->mib, e->ext ? " ddr" : "",
+			   h->in_port);
+		if (e->spl >= 0)
+			seq_printf(s, " limit %d", 2 * e->spl + (int)(h - e->half));
+		if (e->spl_off)
+			seq_puts(s, " limits-off");
 		if (h->in_vid || h->out_vid)
 			seq_printf(s, " vlan %u.%u/%u.%u", h->in_svid, h->in_vid,
 				   h->out_svid, h->out_vid);
@@ -1420,14 +1711,20 @@ static void dpns_nat_hw_init(struct dpns_priv *priv)
 		 SE_NAT_HASH_POLY_SEL(2, 2) | SE_NAT_HASH_POLY_SEL(3, 3) |
 		 SE_NAT_HASH_POLY_SEL(4, 4) | SE_NAT_HASH_POLY_SEL(5, 5) |
 		 SE_NAT_HASH_POLY_SEL(6, 6) | SE_NAT_HASH_POLY_SEL(7, 7));
-	/* counter pairs per entry (mode 1), shared rate limiter, LF full 5-tuple */
+	/*
+	 * counter pairs per entry (mode 1), LF full 5-tuple; rate limiters
+	 * that count bytes, one per direction. A shorter period than one second
+	 * gives a TCP connection less than its limit (half of it at 100 ms).
+	 */
 	dpns_rmw(priv, SE_NAT_CONFIG5,
 		 SE_NAT_SPL_CMPT_LEN | SE_NAT_MIB_MODE | SE_NAT_SPL_CNT_MODE |
-		 SE_NAT_SPL_SOURCE | SE_NAT_V6LF_MODE,
+		 SE_NAT_SPL_MODE | SE_NAT_SPL_SOURCE | SE_NAT_V6LF_MODE,
 		 FIELD_PREP(SE_NAT_V6LF_MODE, DPNS_LF_MODE_FULL) |
 		 FIELD_PREP(SE_NAT_SPL_CMPT_LEN, 24) |
 		 FIELD_PREP(SE_NAT_MIB_MODE, 1) |
-		 FIELD_PREP(SE_NAT_SPL_SOURCE, SE_NAT_SPL_SHARED));
+		 FIELD_PREP(SE_NAT_SPL_CNT_MODE, SE_NAT_SPL_BYTES) |
+		 SE_NAT_SPL_MODE |
+		 FIELD_PREP(SE_NAT_SPL_SOURCE, SE_NAT_SPL_SEPARATE));
 	/* rate limiter period: one second */
 	dpns_w32(priv, SE_NAT_CONFIG6, clk - 1);
 }

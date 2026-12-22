@@ -20,6 +20,14 @@
  * same 3-bit value to the class selector (upper 3 bits) of its DSCP, keeping
  * the lower 3 bits and ECN. Like the other actions, this only changes the
  * packets the NPU forwards itself; the software action does the rest.
+ *
+ * The rate limiters of the TCAM count packets. A filter whose only action is
+ * a police by bytes takes no line: it limits the offloaded connections it
+ * matches instead, through the byte rate limiters of the NAT entries (see
+ * dpns_nat_limits_update()). Such a filter matches the IP version, protocol,
+ * addresses and ports; ingress filters see a connection as it arrives at the
+ * port, egress filters as it leaves, translated. With the conform action
+ * "continue", the filters after it apply as well, in software as in the NPU.
  */
 #include <linux/bitfield.h>
 #include <linux/clk.h>
@@ -33,6 +41,7 @@
 #include <linux/slab.h>
 #include <linux/unaligned.h>
 #include <net/flow_offload.h>
+#include <net/ipv6.h>
 #include <net/pkt_cls.h>
 #include <linux/tc_act/tc_csum.h>
 
@@ -152,6 +161,15 @@ struct dpns_acl_rule {
 	/* police action: packets per second, and its rate limiter or -1 */
 	u64 rate;
 	int spl;
+	/* police by bytes: a limit of the offloaded connections it matches */
+	bool limit;
+	bool limit_last;	/* not "conform continue": the later filters do not apply */
+	u64 limit_rate;		/* bytes per second */
+	u16 n_proto;		/* 0: any */
+	u8 ip_proto;
+	u8 ip_proto_mask;
+	struct dpns_flow_tuple lim_val;
+	struct dpns_flow_tuple lim_mask;
 };
 
 /* what a TCAM line has to hold: @rule for @size ports from @port on */
@@ -372,6 +390,8 @@ static int dpns_acl_sync(struct dpns_acl *acl, struct dpns_acl_table *t,
 	int ret;
 
 	list_for_each_entry(rule, &t->rules, node) {
+		if (rule->limit)
+			continue;
 		n += dpns_acl_slots(t, rule, slot + n,
 				    DPNS_TCAM_LINES - n);
 		if (n > DPNS_TCAM_LINES) {
@@ -732,6 +752,188 @@ static int dpns_acl_parse_action(struct flow_cls_offload *f,
 	return 0;
 }
 
+/* the only action is a police by bytes */
+static bool dpns_acl_is_limit(struct flow_cls_offload *f)
+{
+	struct flow_rule *fr = flow_cls_offload_flow_rule(f);
+	const struct flow_action_entry *act = &fr->action.entries[0];
+
+	return fr->action.num_entries == 1 && act->id == FLOW_ACTION_POLICE &&
+	       act->police.rate_bytes_ps;
+}
+
+/* a filter that limits the offloaded connections it matches */
+static int dpns_acl_parse_limit(struct flow_cls_offload *f,
+				struct dpns_acl_rule *rule,
+				struct netlink_ext_ack *extack)
+{
+	struct flow_rule *fr = flow_cls_offload_flow_rule(f);
+	const struct flow_action_entry *act = &fr->action.entries[0];
+	struct flow_dissector *d = fr->match.dissector;
+	u16 addr_type = 0;
+	int i;
+
+	if (!flow_action_basic_hw_stats_check(&fr->action, extack))
+		return -EOPNOTSUPP;
+	if (act->police.exceed.act_id != FLOW_ACTION_DROP ||
+	    (act->police.notexceed.act_id != FLOW_ACTION_PIPE &&
+	     act->police.notexceed.act_id != FLOW_ACTION_ACCEPT &&
+	     act->police.notexceed.act_id != FLOW_ACTION_CONTINUE) ||
+	    act->police.peakrate_bytes_ps || act->police.avrate ||
+	    act->police.overhead) {
+		NL_SET_ERR_MSG_MOD(extack, "Police: byte rate, drop the excess");
+		return -EOPNOTSUPP;
+	}
+	if (DIV_ROUND_UP_ULL(act->police.rate_bytes_ps, DPNS_NAT_SPL_UNIT) >=
+	    DPNS_NAT_SPL_MAX) {
+		NL_SET_ERR_MSG_MOD(extack, "Police: rate too high");
+		return -EOPNOTSUPP;
+	}
+	rule->limit = true;
+	/* "pipe" ends the classification as well, after the last action */
+	rule->limit_last = act->police.notexceed.act_id != FLOW_ACTION_CONTINUE;
+	rule->limit_rate = act->police.rate_bytes_ps;
+
+	if (d->used_keys & ~(BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) |
+			     BIT_ULL(FLOW_DISSECTOR_KEY_BASIC) |
+			     BIT_ULL(FLOW_DISSECTOR_KEY_IPV4_ADDRS) |
+			     BIT_ULL(FLOW_DISSECTOR_KEY_IPV6_ADDRS) |
+			     BIT_ULL(FLOW_DISSECTOR_KEY_PORTS))) {
+		NL_SET_ERR_MSG_MOD(extack, "Police by bytes: only IP addresses, protocol and ports");
+		return -EOPNOTSUPP;
+	}
+
+	if (flow_rule_match_key(fr, FLOW_DISSECTOR_KEY_CONTROL)) {
+		struct flow_match_control m;
+
+		flow_rule_match_control(fr, &m);
+		if (m.mask->flags) {
+			NL_SET_ERR_MSG_MOD(extack, "Fragment flags not supported");
+			return -EOPNOTSUPP;
+		}
+		addr_type = m.key->addr_type;
+	}
+
+	if (flow_rule_match_key(fr, FLOW_DISSECTOR_KEY_BASIC)) {
+		struct flow_match_basic m;
+
+		flow_rule_match_basic(fr, &m);
+		rule->n_proto = ntohs(m.key->n_proto) & ntohs(m.mask->n_proto);
+		if (rule->n_proto && rule->n_proto != ETH_P_IP &&
+		    rule->n_proto != ETH_P_IPV6) {
+			NL_SET_ERR_MSG_MOD(extack, "Only IPv4 and IPv6 rules");
+			return -EOPNOTSUPP;
+		}
+		rule->ip_proto = m.key->ip_proto & m.mask->ip_proto;
+		rule->ip_proto_mask = m.mask->ip_proto;
+	}
+
+	if (addr_type == FLOW_DISSECTOR_KEY_IPV4_ADDRS &&
+	    flow_rule_match_key(fr, FLOW_DISSECTOR_KEY_IPV4_ADDRS)) {
+		struct flow_match_ipv4_addrs m;
+
+		flow_rule_match_ipv4_addrs(fr, &m);
+		rule->lim_mask.src.s6_addr32[3] = m.mask->src;
+		rule->lim_val.src.s6_addr32[3] = m.key->src & m.mask->src;
+		rule->lim_mask.dst.s6_addr32[3] = m.mask->dst;
+		rule->lim_val.dst.s6_addr32[3] = m.key->dst & m.mask->dst;
+	}
+
+	if (addr_type == FLOW_DISSECTOR_KEY_IPV6_ADDRS &&
+	    flow_rule_match_key(fr, FLOW_DISSECTOR_KEY_IPV6_ADDRS)) {
+		struct flow_match_ipv6_addrs m;
+
+		flow_rule_match_ipv6_addrs(fr, &m);
+		rule->lim_mask.src = m.mask->src;
+		rule->lim_mask.dst = m.mask->dst;
+		for (i = 0; i < 4; i++) {
+			rule->lim_val.src.s6_addr32[i] = m.key->src.s6_addr32[i] &
+						     m.mask->src.s6_addr32[i];
+			rule->lim_val.dst.s6_addr32[i] = m.key->dst.s6_addr32[i] &
+						     m.mask->dst.s6_addr32[i];
+		}
+	}
+
+	if (flow_rule_match_key(fr, FLOW_DISSECTOR_KEY_PORTS)) {
+		struct flow_match_ports m;
+
+		flow_rule_match_ports(fr, &m);
+		rule->lim_mask.sport = m.mask->src;
+		rule->lim_val.sport = m.key->src & m.mask->src;
+		rule->lim_mask.dport = m.mask->dst;
+		rule->lim_val.dport = m.key->dst & m.mask->dst;
+	}
+
+	return 0;
+}
+
+static bool dpns_acl_addr_match(const struct in6_addr *a,
+				const struct in6_addr *val,
+				const struct in6_addr *mask)
+{
+	return !ipv6_masked_addr_cmp(a, mask, val);
+}
+
+/* does @rule match the packets of @d as they are at @t? */
+static bool dpns_acl_limit_match(const struct dpns_acl_rule *rule,
+				 const struct dpns_flow_dir *d,
+				 const struct dpns_flow_tuple *t, bool plain)
+{
+	if (rule->n_proto &&
+	    (!plain || rule->n_proto != (d->v6 ? ETH_P_IPV6 : ETH_P_IP)))
+		return false;
+
+	return !((d->proto ^ rule->ip_proto) & rule->ip_proto_mask) &&
+	       dpns_acl_addr_match(&t->src, &rule->lim_val.src, &rule->lim_mask.src) &&
+	       dpns_acl_addr_match(&t->dst, &rule->lim_val.dst, &rule->lim_mask.dst) &&
+	       !((t->sport ^ rule->lim_val.sport) & rule->lim_mask.sport) &&
+	       !((t->dport ^ rule->lim_val.dport) & rule->lim_mask.dport);
+}
+
+/*
+ * The byte rate limit the filters put on @d: none, or one filter. As in tc,
+ * the first matching filter of a hook ends its classification, unless its
+ * conform action is "continue". More than one limit, from either hook, is
+ * more than the hardware can do: -EBUSY. Other filters are not taken into
+ * account: they are lines of the TCAM, which applies them as well.
+ */
+int dpns_acl_flow_limit(struct dpns_priv *priv, const struct dpns_flow_dir *d,
+			struct dpns_flow_limit *lim)
+{
+	struct dpns_acl *acl = priv->acl;
+	const struct dpns_acl_rule *rule;
+	unsigned int n = 0, egress;
+
+	*lim = (struct dpns_flow_limit){};
+	if (!acl)
+		return 0;
+
+	mutex_lock(&acl->lock);
+	for (egress = 0; egress < ARRAY_SIZE(acl->table); egress++) {
+		int port = egress ? d->out_port : d->in_port;
+
+		/* the filters of our ports see nothing else */
+		if (port < 0 || port >= DPNS_PHYS_PORTS)
+			continue;
+		list_for_each_entry(rule, &acl->table[egress].rules, node) {
+			if (!rule->limit || !(rule->ports & BIT(port)) ||
+			    !dpns_acl_limit_match(rule, d,
+						  egress ? &d->out : &d->in,
+						  egress ? d->out_plain : d->in_plain))
+				continue;
+			if (!n++) {
+				lim->id = rule->cookie;
+				lim->rate = rule->limit_rate;
+			}
+			if (rule->limit_last)
+				break;
+		}
+	}
+	mutex_unlock(&acl->lock);
+
+	return n > 1 ? -EBUSY : 0;
+}
+
 static struct dpns_acl_rule *dpns_acl_find(struct dpns_acl_table *t,
 					   unsigned long cookie)
 {
@@ -758,6 +960,7 @@ static int dpns_acl_replace(struct dpns_acl_block *ab,
 	struct dpns_acl_table *t = &ab->acl->table[ab->egress];
 	struct netlink_ext_ack *extack = f->common.extack;
 	struct dpns_acl_rule *rule, *pos;
+	bool limits = false;
 	int ret = 0;
 
 	if (f->common.chain_index) {
@@ -781,11 +984,15 @@ static int dpns_acl_replace(struct dpns_acl_block *ab,
 	rule->spl = -1;
 	memset(rule->mask, 0xff, sizeof(rule->mask));
 
-	ret = dpns_acl_parse_match(f, rule, ab->egress, extack);
-	if (!ret)
-		ret = dpns_acl_parse_action(f, rule, extack);
-	if (!ret)
-		ret = dpns_acl_spl_get(ab->acl, rule, extack);
+	if (dpns_acl_is_limit(f)) {
+		ret = dpns_acl_parse_limit(f, rule, extack);
+	} else {
+		ret = dpns_acl_parse_match(f, rule, ab->egress, extack);
+		if (!ret)
+			ret = dpns_acl_parse_action(f, rule, extack);
+		if (!ret)
+			ret = dpns_acl_spl_get(ab->acl, rule, extack);
+	}
 	if (ret) {
 		kfree(rule);
 		goto out;
@@ -801,9 +1008,15 @@ static int dpns_acl_replace(struct dpns_acl_block *ab,
 	if (ret) {
 		dpns_acl_del(ab->acl, rule);
 		dpns_acl_sync(ab->acl, t, NULL);
+	} else {
+		limits = rule->limit;
 	}
 out:
 	mutex_unlock(&ab->acl->lock);
+
+	/* the NAT takes our lock: not with it held */
+	if (limits)
+		dpns_nat_limits_update(ab->acl->priv);
 
 	return ret;
 }
@@ -812,15 +1025,19 @@ out:
  * Remove a filter, or only its port if that leaves the block: then the port
  * does no lookups any more, and the rule needs no more lines than before.
  */
-static void dpns_acl_remove(struct dpns_acl_block *ab, struct dpns_acl_table *t,
+static bool dpns_acl_remove(struct dpns_acl_block *ab, struct dpns_acl_table *t,
 			    struct dpns_acl_rule *rule)
 {
+	bool limit = rule->limit;
+
 	if (t->port_block[ab->port] != ab->block)
 		rule->ports &= ~BIT(ab->port);
 	else
 		rule->ports = 0;
 	if (!rule->ports)
 		dpns_acl_del(ab->acl, rule);
+
+	return limit;
 }
 
 static int dpns_acl_destroy(struct dpns_acl_block *ab,
@@ -828,14 +1045,18 @@ static int dpns_acl_destroy(struct dpns_acl_block *ab,
 {
 	struct dpns_acl_table *t = &ab->acl->table[ab->egress];
 	struct dpns_acl_rule *rule;
+	bool limits = false;
 
 	mutex_lock(&ab->acl->lock);
 	rule = dpns_acl_find(t, f->cookie);
 	if (rule) {
-		dpns_acl_remove(ab, t, rule);
+		limits = dpns_acl_remove(ab, t, rule);
 		dpns_acl_sync(ab->acl, t, NULL);
 	}
 	mutex_unlock(&ab->acl->lock);
+
+	if (limits)
+		dpns_nat_limits_update(ab->acl->priv);
 
 	return 0;
 }
@@ -923,14 +1144,18 @@ static void dpns_acl_block_release(void *cb_priv)
 	struct dpns_acl_block *ab = cb_priv;
 	struct dpns_acl_table *t = &ab->acl->table[ab->egress];
 	struct dpns_acl_rule *rule, *tmp;
+	bool limits = false;
 
 	dpns_acl_unbind(ab);
 	mutex_lock(&ab->acl->lock);
 	list_for_each_entry_safe(rule, tmp, &t->rules, node)
 		if (rule->block == ab->block)
-			dpns_acl_remove(ab, t, rule);
+			limits |= dpns_acl_remove(ab, t, rule);
 	dpns_acl_sync(ab->acl, t, NULL);
 	mutex_unlock(&ab->acl->lock);
+
+	if (limits)
+		dpns_nat_limits_update(ab->acl->priv);
 	kfree(ab);
 }
 

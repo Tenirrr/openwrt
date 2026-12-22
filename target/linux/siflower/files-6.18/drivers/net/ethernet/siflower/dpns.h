@@ -6,6 +6,7 @@
 #define __SF_DPNS_H__
 
 #include <linux/atomic.h>
+#include <linux/in6.h>
 #include <linux/io.h>
 #include <linux/mutex.h>
 #include <linux/netdevice.h>
@@ -159,6 +160,44 @@ int dpns_br_init(struct dpns_priv *priv);
 int dpns_acl_init(struct dpns_priv *priv);
 void dpns_acl_exit(struct dpns_priv *priv);
 void dpns_acl_show(struct dpns_priv *priv, struct seq_file *s);
+
+/* addresses (IPv4 in the last word) and ports of a packet, network order */
+struct dpns_flow_tuple {
+	struct in6_addr src;
+	struct in6_addr dst;
+	__be16 sport;
+	__be16 dport;
+};
+
+/* one direction of an offloaded connection, as the tc filters see it */
+struct dpns_flow_dir {
+	bool v6;
+	u8 proto;
+	int in_port;		/* negative: not one of our ports */
+	int out_port;
+	/* no VLAN tag or PPPoE header: "protocol ip" filters see the packet */
+	bool in_plain;
+	bool out_plain;
+	struct dpns_flow_tuple in;	/* as it arrives */
+	struct dpns_flow_tuple out;	/* as it leaves, translated */
+};
+
+/*
+ * byte rate limiters of the NAT entries: credits of 64 bytes per period
+ * (one second); the largest credit means no limit
+ */
+#define DPNS_NAT_SPL_UNIT		64
+#define DPNS_NAT_SPL_MAX		0xffffff
+
+/* the byte rate limit of a tc filter: id 0 is none */
+struct dpns_flow_limit {
+	unsigned long id;
+	u64 rate;		/* bytes per second */
+};
+
+int dpns_acl_flow_limit(struct dpns_priv *priv, const struct dpns_flow_dir *d,
+			struct dpns_flow_limit *lim);
+void dpns_nat_limits_update(struct dpns_priv *priv);
 void dpns_br_exit(struct dpns_priv *priv);
 int dpns_br_mc_ports(struct dpns_priv *priv, struct net_device *bridge,
 		     const u8 *addr, u16 vid, u32 *ports, bool *tagged);

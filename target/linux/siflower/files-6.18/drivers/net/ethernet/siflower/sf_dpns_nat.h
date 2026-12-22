@@ -55,8 +55,10 @@
 #define  SE_NAT_V6LF_MODE		GENMASK(14, 12)
 #define  SE_NAT_MIB_MODE		GENMASK(11, 8)
 #define  SE_NAT_SPL_CNT_MODE		GENMASK(4, 3)
+#define   SE_NAT_SPL_BYTES		0
+#define  SE_NAT_SPL_MODE		BIT(2)
 #define  SE_NAT_SPL_SOURCE		GENMASK(1, 0)
-#define   SE_NAT_SPL_SHARED		3
+#define   SE_NAT_SPL_SEPARATE		0	/* SNAT and DNAT: index bit 0 */
 #define SE_NAT_CONFIG6			0x18801c
 #define SE_NAT_CLR			0x188024
 #define  SE_NAT_CLR_ALL			GENMASK(10, 0)
@@ -79,6 +81,7 @@ enum dpns_nat_table_id {
 	DPNS_NAT_SNAT_HASH1	= 3,
 	DPNS_NAT_NAPT0		= 4,
 	DPNS_NAT_NAPT1		= 5,
+	DPNS_NAT_SPEEDLIMIT	= 7,
 	DPNS_NAT_RT_IP0		= 8,
 	DPNS_NAT_RT_IP1		= 9,
 };
@@ -108,6 +111,9 @@ enum dpns_nat_table_id {
  * 5 in the 4K entry "hash1" table. Sub-table i uses CRC-16 polynomial i.
  */
 #define DPNS_NAT_SUB_TABLES		8
+
+/* byte rate limiters: 256, in pairs (SNAT, DNAT) */
+#define DPNS_NAT_SPL_PAIRS		128
 #define DPNS_NAT_HASH0_SIZE		0x2000
 
 /* LF (routing without NAT) lookup key: the full 5-tuple */
@@ -130,6 +136,8 @@ enum dpns_nat_table_id {
 #define NAPT6_PUBMAC_OFS		333
 #define NAPT6_STAT_EN_OFS		348
 #define NAPT6_STAT_INDEX_OFS		349
+#define NAPT6_SPL_EN_OFS		358
+#define NAPT6_SPL_INDEX_OFS		359
 #define NAPT6_SOPORT_OFS		367
 #define NAPT6_DOPORT_OFS		372
 #define NAPT6_V6_OFS			377
@@ -164,6 +172,10 @@ enum dpns_nat_table_id {
 #define NAPT4_STAT_EN_LEN		1
 #define NAPT4_STAT_INDEX_OFS		157
 #define NAPT4_STAT_INDEX_LEN		9
+#define NAPT4_SPL_EN_OFS		166
+#define NAPT4_SPL_EN_LEN		1
+#define NAPT4_SPL_INDEX_OFS		167
+#define NAPT4_SPL_INDEX_LEN		8
 #define NAPT4_SOPORT_OFS		175
 #define NAPT4_SOPORT_LEN		5
 #define NAPT4_DOPORT_OFS		180
@@ -208,6 +220,10 @@ enum dpns_nat_table_id {
 #define ENAPT4_STAT_EN_LEN		1
 #define ENAPT4_STAT_INDEX_OFS		179
 #define ENAPT4_STAT_INDEX_LEN		9
+#define ENAPT4_SPL_EN_OFS		188
+#define ENAPT4_SPL_EN_LEN		1
+#define ENAPT4_SPL_INDEX_OFS		189
+#define ENAPT4_SPL_INDEX_LEN		8
 #define ENAPT4_NAT_ID_OFS		197
 #define ENAPT4_NAT_ID_LEN		16
 #define ENAPT4_OPORT_OFS		213
