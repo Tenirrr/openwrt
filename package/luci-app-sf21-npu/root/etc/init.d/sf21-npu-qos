@@ -1,0 +1,393 @@
+#!/bin/sh /etc/rc.common
+# Hardware QoS on the Siflower SF21 NPU, configured from /etc/config/sf21-npu-qos.
+#
+# Only standard tc objects are created; the NPU driver offloads them:
+#  - port sections: an optional TBF shaper at the root of the egress port and a
+#    PRIO (strict priority) qdisc with three bands, "high", "normal" and "low",
+#    or an ETS (weighted) qdisc below it. The NPU shares the bandwidth between
+#    its queues, one per priority, so ETS gets a band per priority 0-7, with
+#    the weight of the class of the priority,
+#  - class sections: flower filters on the ingress of all NPU ports that set
+#    the priority of matching packets (high 6, normal 0, low 1), which selects
+#    the band (and the NPU queue) at the egress port, and/or the class
+#    selector (upper 3 bits) of their DSCP. The ports share a tc block: a
+#    filter of it takes one of the 16 rules of the NPU, and a filter of its
+#    own on every port would take one for each port,
+#  - limit sections: police filters, on the ingress of the ports for the
+#    upload of a host or network and on their egress (a second shared block)
+#    for its download. The NPU applies them to the connections it forwards,
+#    with the byte rate limiters of its NAT entries.
+# Unclassified traffic is "normal".
+
+START=60
+USE_PROCD=1
+
+STATE=/var/run/sf21-npu-qos
+PRIO_BASE=40000
+LIMIT_PRIO_BASE=30000
+BLOCK=4021
+BLOCK_OUT=4022
+# priority -> band: the default PRIO priomap (6, 7 -> 0; 0, 4 -> 1; others -> 2)
+PRIOMAP="1 2 2 2 1 2 0 0 1 1 1 1 1 1 1 1"
+# ETS: priority 0-7 -> band 0-7, the others -> band 0 (normal)
+ETS_PRIOMAP="0 1 2 3 4 5 6 7 0 0 0 0 0 0 0 0"
+
+log() {
+	logger -t sf21-npu-qos "$*"
+}
+
+npu_ports() {
+	local d
+
+	for d in /sys/class/net/eth*; do
+		[ -e "$d/device" ] && [ "$(basename "$(readlink -f "$d/device/driver")")" = sfxgmac ] &&
+			echo "${d##*/}"
+	done
+}
+
+run_tc() {
+	tc "$@" 2>/tmp/sf21-npu-qos.err && return 0
+	log "tc $*: $(cat /tmp/sf21-npu-qos.err)"
+	return 1
+}
+
+qos_port() {
+	local cfg="$1" device rate sched weights burst quanta band parent
+
+	config_get device "$cfg" device
+	config_get rate "$cfg" rate 0
+	config_get sched "$cfg" sched prio
+	config_get weights "$cfg" weights "4 2 1"
+
+	[ -n "$device" ] && [ -d "/sys/class/net/$device" ] || {
+		log "port $cfg: no device '$device'"
+		return
+	}
+	case "$rate" in
+	''|*[!0-9]*) log "port $cfg: bad rate '$rate'"; return ;;
+	esac
+
+	tc qdisc del dev "$device" root 2>/dev/null
+	parent=root
+	if [ "$rate" -gt 0 ]; then
+		# a burst of at least one 4 ms tick at the shaped rate
+		burst=$((rate * 500))
+		[ "$burst" -lt 131072 ] && burst=131072
+		run_tc qdisc replace dev "$device" root handle 1: \
+			tbf rate "${rate}mbit" burst "$burst" latency 20ms || return
+		parent="parent 1:1"
+	fi
+	echo "qdisc $device" >> "$STATE"
+
+	case "$sched" in
+	prio)
+		run_tc qdisc add dev "$device" $parent handle 10: prio bands 3 priomap $PRIOMAP
+		;;
+	ets)
+		set -- $weights
+		weights="${1:-4} ${2:-2} ${3:-1}"
+		quanta=
+		# the PRIO band (class) of priorities 0-7
+		for band in 1 2 2 2 1 2 0 0; do
+			set -- $weights
+			shift $band
+			quanta="$quanta $(( $1 * 1500 ))"
+		done
+		run_tc qdisc add dev "$device" $parent handle 10: \
+			ets bands 8 quanta $quanta priomap $ETS_PRIOMAP
+		;;
+	none)
+		;;
+	*)
+		log "port $cfg: unknown scheduler '$sched'"
+		;;
+	esac
+}
+
+# "a.b.c.d[/len]" -> ip, "x:y::[/len]" -> ipv6
+addr_family() {
+	case "$1" in
+	'') ;;
+	*:*) echo ipv6 ;;
+	*.*) echo ip ;;
+	esac
+}
+
+# name or number of a DSCP -> the TOS byte
+dscp_tos() {
+	local n="$1"
+
+	case "$n" in
+	CS[0-7]) n=$(( ${n#CS} * 8 )) ;;
+	AF[1-4][1-3]) n=${n#AF}; n=$(( ${n%?} * 8 + ${n#?} * 2 )) ;;
+	VA) n=44 ;;
+	EF) n=46 ;;
+	LE) n=1 ;;
+	''|*[!0-9]*|???*) return 1 ;;
+	esac
+	n=${n#0}
+	[ "${n:-0}" -le 63 ] && printf '0x%02x' $(( ${n:-0} * 4 ))
+}
+
+# put the NPU ports into the tc blocks (ingress and egress), those with a
+# clsact qdisc of somebody else get their own filters
+classify_init() {
+	local dev
+
+	TARGETS=
+	for dev in $PORTS; do
+		if tc qdisc add dev "$dev" ingress_block "$BLOCK" egress_block "$BLOCK_OUT" clsact 2>/dev/null; then
+			echo "clsact $dev" >> "$STATE"
+			TARGETS="block:"
+		fi
+	done
+	for dev in $PORTS; do
+		grep -qx "clsact $dev" "$STATE" || TARGETS="$TARGETS dev:$dev"
+	done
+}
+
+# add_filter <ingress|egress> <family> <prio> <match> <actions>
+add_filter() {
+	local dir="$1" family="$2" prio="$3" match="$4" actions="$5" t where
+
+	for t in $TARGETS; do
+		case "$t:$dir" in
+		block:*:ingress) where="block $BLOCK" ;;
+		block:*:egress) where="block $BLOCK_OUT" ;;
+		*) where="dev ${t#*:} $dir" ;;
+		esac
+		run_tc filter add $where protocol "$family" prio "$prio" \
+			flower $match $actions &&
+			[ "${t%%:*}" = dev ] &&
+			echo "filter ${t#*:} $prio $dir" >> "$STATE"
+	done
+}
+
+# the actions of a class: the priority, the DSCP class (the NPU sets it only
+# for the protocol of the filter, and does both only for the same value)
+class_actions() {
+	local family="$1" actions=""
+
+	[ -n "$CLASS_PRIO" ] && actions="action skbedit priority $CLASS_PRIO"
+	if [ -n "$CLASS_DSCP" ]; then
+		[ -n "$actions" ] && actions="$actions pipe"
+		case "$family" in
+		ip) actions="$actions action pedit ex munge ip dsfield set $((CLASS_DSCP * 32)) retain 0xe0 pipe action csum ip" ;;
+		ipv6) actions="$actions action pedit ex munge ip6 traffic_class set $((CLASS_DSCP * 32)) retain 0xe0" ;;
+		esac
+	fi
+	echo "$actions"
+}
+
+class_filter() {
+	local family="$1" match="$2"
+
+	add_filter ingress "$family" "$FILTER_PRIO" "$match" "$(class_actions "$family")"
+	FILTER_PRIO=$((FILTER_PRIO + 1))
+}
+
+qos_class() {
+	local cfg="$1" enabled priority proto src dest sport dport dscp dscp_class tos fs fd family match
+
+	config_get_bool enabled "$cfg" enabled 1
+	[ "$enabled" = 1 ] || return
+	config_get priority "$cfg" priority normal
+	config_get proto "$cfg" proto
+	config_get src "$cfg" src_ip
+	config_get dest "$cfg" dest_ip
+	config_get sport "$cfg" src_port
+	config_get dport "$cfg" dest_port
+	config_get dscp "$cfg" dscp
+	config_get dscp_class "$cfg" dscp_class
+
+	case "$priority" in
+	high) CLASS_PRIO=6 ;;
+	normal) CLASS_PRIO=0 ;;
+	low) CLASS_PRIO=1 ;;
+	none) CLASS_PRIO= ;;
+	*) log "class $cfg: unknown priority '$priority'"; return ;;
+	esac
+	case "$dscp_class" in
+	''|[0-7]) CLASS_DSCP=$dscp_class ;;
+	*) log "class $cfg: bad DSCP class '$dscp_class'"; return ;;
+	esac
+	[ -n "$CLASS_PRIO$CLASS_DSCP" ] || {
+		log "class $cfg: neither a priority nor a DSCP class to set"
+		return
+	}
+
+	fs=$(addr_family "$src")
+	fd=$(addr_family "$dest")
+	if [ -n "$fs" ] && [ -n "$fd" ] && [ "$fs" != "$fd" ]; then
+		log "class $cfg: source and destination of different IP versions"
+		return
+	fi
+	family=${fs:-$fd}
+
+	match=""
+	case "$proto" in
+	tcp|udp|icmp) match="ip_proto $proto" ;;
+	icmpv6) match="ip_proto ipv6-icmp" ;;
+	'') ;;
+	*) log "class $cfg: unknown protocol '$proto'"; return ;;
+	esac
+	if [ -n "$sport$dport" ]; then
+		case "$proto" in
+		tcp|udp) ;;
+		*) log "class $cfg: ports need protocol tcp or udp"; return ;;
+		esac
+	fi
+	[ -n "$src" ] && match="$match src_ip $src"
+	[ -n "$dest" ] && match="$match dst_ip $dest"
+	[ -n "$sport" ] && match="$match src_port $sport"
+	[ -n "$dport" ] && match="$match dst_port $dport"
+	if [ -n "$dscp" ]; then
+		tos=$(dscp_tos "$dscp") || {
+			log "class $cfg: unknown DSCP '$dscp'"
+			return
+		}
+		match="$match ip_tos $tos/0xfc"
+	fi
+
+	case "$family:$proto" in
+	ip:icmpv6|ipv6:icmp)
+		log "class $cfg: protocol $proto does not match the addresses"
+		return
+		;;
+	:icmp) family=ip ;;
+	:icmpv6) family=ipv6 ;;
+	esac
+
+	if [ -n "$family" ]; then
+		class_filter "$family" "$match"
+	else
+		class_filter ip "$match"
+		class_filter ipv6 "$match"
+	fi
+}
+
+# "12.5" Mbit/s -> police burst in bytes: 100 ms of traffic, at least 32 KiB
+limit_burst() {
+	awk -v r="$1" 'BEGIN { b = int(r * 12500); print (b < 32768) ? 32768 : b }'
+}
+
+# "continue": the later filters (other limits, the classes) apply as well
+limit_police() {
+	echo "action police rate ${1}mbit burst $(limit_burst "$1") conform-exceed drop/continue"
+}
+
+# limit_filters <family> <upload> <download> <ingress match> <egress match>
+limit_filters() {
+	[ -n "$2" ] && add_filter ingress "$1" "$LIMIT_PRIO" "$4" "$(limit_police "$2")"
+	[ -n "$3" ] && add_filter egress "$1" "$LIMIT_PRIO" "$5" "$(limit_police "$3")"
+	LIMIT_PRIO=$((LIMIT_PRIO + 1))
+}
+
+valid_rate() {
+	case "$1" in
+	''|0|0.0) return 1 ;;
+	*[!0-9.]*|*.*.*|.*) return 2 ;;
+	esac
+}
+
+qos_limit() {
+	local cfg="$1" enabled addr proto port up down family in out r
+
+	config_get_bool enabled "$cfg" enabled 1
+	[ "$enabled" = 1 ] || return
+	config_get addr "$cfg" address
+	config_get proto "$cfg" proto
+	config_get port "$cfg" remote_port
+	config_get up "$cfg" upload
+	config_get down "$cfg" download
+
+	for r in up down; do
+		eval "valid_rate \"\$$r\""
+		case $? in
+		1) eval "$r=" ;;
+		2) log "limit $cfg: bad rate"; return ;;
+		esac
+	done
+	[ -n "$up$down" ] || {
+		log "limit $cfg: no upload or download rate"
+		return
+	}
+
+	family=$(addr_family "$addr")
+	in=""
+	out=""
+	case "$proto" in
+	tcp|udp) in="ip_proto $proto"; out="ip_proto $proto" ;;
+	'') ;;
+	*) log "limit $cfg: unknown protocol '$proto'"; return ;;
+	esac
+	if [ -n "$port" ]; then
+		[ -n "$proto" ] || {
+			log "limit $cfg: a port needs protocol tcp or udp"
+			return
+		}
+		in="$in dst_port $port"
+		out="$out src_port $port"
+	fi
+	if [ -n "$addr" ]; then
+		in="$in src_ip $addr"
+		out="$out dst_ip $addr"
+	fi
+
+	if [ -n "$family" ]; then
+		limit_filters "$family" "$up" "$down" "$in" "$out"
+	elif [ -z "$proto" ]; then
+		# one limit for IPv4 and IPv6 together
+		limit_filters all "$up" "$down" "" ""
+	else
+		limit_filters ip "$up" "$down" "$in" "$out"
+		limit_filters ipv6 "$up" "$down" "$in" "$out"
+	fi
+}
+
+clear_state() {
+	local what dev prio
+
+	[ -f "$STATE" ] || return 0
+	# filters before the clsact qdiscs that hold them
+	while read -r what dev prio dir; do
+		[ "$what" = filter ] && tc filter del dev "$dev" "${dir:-ingress}" prio "$prio" 2>/dev/null
+	done < "$STATE"
+	while read -r what dev prio dir; do
+		case "$what" in
+		qdisc) tc qdisc del dev "$dev" root 2>/dev/null ;;
+		clsact) tc qdisc del dev "$dev" clsact 2>/dev/null ;;
+		esac
+	done < "$STATE"
+	rm -f "$STATE"
+}
+
+start_service() {
+	local enabled
+
+	clear_state
+	config_load sf21-npu-qos
+	config_get_bool enabled globals enabled 0
+	[ "$enabled" = 1 ] || return 0
+
+	: > "$STATE"
+	PORTS=$(npu_ports)
+	FILTER_PRIO=$PRIO_BASE
+	LIMIT_PRIO=$LIMIT_PRIO_BASE
+	classify_init
+	config_foreach qos_port port
+	config_foreach qos_limit limit
+	config_foreach qos_class class
+}
+
+stop_service() {
+	clear_state
+}
+
+reload_service() {
+	start
+}
+
+service_triggers() {
+	procd_add_reload_trigger sf21-npu-qos
+}

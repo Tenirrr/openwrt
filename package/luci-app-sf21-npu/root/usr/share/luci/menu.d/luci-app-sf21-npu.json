@@ -1,0 +1,39 @@
+{
+	"admin/network/sf21-npu": {
+		"title": "NPU offload",
+		"order": 62,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-sf21-npu" ]
+		}
+	},
+
+	"admin/network/sf21-npu/status": {
+		"title": "Status",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "sf21-npu/status"
+		}
+	},
+
+	"admin/network/sf21-npu/connections": {
+		"title": "Connections",
+		"order": 15,
+		"action": {
+			"type": "view",
+			"path": "sf21-npu/connections"
+		}
+	},
+
+	"admin/network/sf21-npu/settings": {
+		"title": "Settings",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "sf21-npu/settings"
+		}
+	}
+}

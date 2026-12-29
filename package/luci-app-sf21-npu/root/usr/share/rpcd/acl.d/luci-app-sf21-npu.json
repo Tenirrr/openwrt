@@ -1,0 +1,14 @@
+{
+	"luci-app-sf21-npu": {
+		"description": "Grant access to the Siflower SF21 NPU status and settings",
+		"read": {
+			"ubus": {
+				"luci.sf21-npu": [ "getStatus", "getConnections" ]
+			},
+			"uci": [ "sf21-npu-qos", "firewall", "network" ]
+		},
+		"write": {
+			"uci": [ "sf21-npu-qos", "firewall" ]
+		}
+	}
+}

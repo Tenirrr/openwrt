@@ -1,0 +1,335 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: Apache-2.0
+// Status of the Siflower SF21 NPU (DPNS) for LuCI.
+
+'use strict';
+
+import { readfile, popen, glob, readlink, stat, open } from 'fs';
+
+function trim_file(path) {
+	const s = readfile(path);
+	return (s != null) ? trim(s) : null;
+}
+
+function read_int(path) {
+	const s = trim_file(path);
+	return (s != null && match(s, /^-?[0-9]+$/)) ? +s : null;
+}
+
+function basename(path) {
+	return path ? replace(path, /^.*\//, '') : null;
+}
+
+function command(cmd) {
+	const fd = popen(cmd);
+
+	if (!fd)
+		return null;
+
+	const out = fd.read('all');
+	fd.close();
+
+	return out;
+}
+
+function json_command(cmd) {
+	const out = command(cmd);
+
+	try {
+		return out ? json(out) : null;
+	}
+	catch (e) {
+		return null;
+	}
+}
+
+// Connections in the conntrack table: offloaded to the NPU ([HW_OFFLOAD]),
+// in the software flowtable ([OFFLOAD]) and the total.
+function flows() {
+	const res = {
+		count: read_int('/proc/sys/net/netfilter/nf_conntrack_count'),
+		max: read_int('/proc/sys/net/netfilter/nf_conntrack_max'),
+		hw4: 0, hw6: 0, sw4: 0, sw6: 0
+	};
+
+	const n = split(trim(command("awk '" +
+		'/\\[HW_OFFLOAD\\]/ { h[$1]++; next } ' +
+		'/\\[OFFLOAD\\]/ { s[$1]++ } ' +
+		'END { print h["ipv4"]+0, h["ipv6"]+0, s["ipv4"]+0, s["ipv6"]+0 }' +
+		"' /proc/net/nf_conntrack 2>/dev/null") ?? ''), ' ');
+
+	if (length(n) == 4) {
+		res.hw4 = +n[0];
+		res.hw6 = +n[1];
+		res.sw4 = +n[2];
+		res.sw6 = +n[3];
+	}
+
+	// NAT entry halves with a rate limit, and connections out of the NPU
+	// because their limits do not fit (debugfs of the driver, if mounted)
+	const l = split(trim(command("awk '" +
+		'/ limit / { l++ } / limits-off/ { o++ } ' +
+		'END { print l+0, o+0 }' +
+		"' /sys/kernel/debug/dpns/flows 2>/dev/null") ?? ''), ' ');
+
+	if (length(l) == 2) {
+		res.limited = +l[0];
+		res.limits_off = +l[1];
+	}
+
+	return res;
+}
+
+// Offloaded connections with their counters from /proc/net/nf_conntrack. The
+// flowtable adds the NPU counters to conntrack about once a second. Sorted by
+// bytes, at most "limit" of them.
+function connections(limit) {
+	const res = { total: 0, list: [] };
+	const fd = open('/proc/net/nf_conntrack', 'r');
+
+	if (!fd)
+		return res;
+
+	for (let line = fd.read('line'); length(line); line = fd.read('line')) {
+		const hw = index(line, '[HW_OFFLOAD]') >= 0;
+
+		if (!hw && index(line, '[OFFLOAD]') < 0)
+			continue;
+
+		const t = split(trim(line), /[ \t]+/);
+		const c = { v6: t[0] == 'ipv6', proto: t[2], hw };
+		const dir = [ {}, {} ];
+		let d = -1;
+
+		for (let w in t) {
+			const m = match(w, /^([a-z]+)=(.*)$/);
+
+			if (!m)
+				continue;
+
+			if (m[1] == 'src')
+				d++;
+
+			if (d >= 0 && d < 2)
+				dir[d][m[1]] = m[2];
+		}
+
+		c.src = dir[0].src;
+		c.dst = dir[0].dst;
+		c.sport = +(dir[0].sport ?? 0);
+		c.dport = +(dir[0].dport ?? 0);
+		/* the addresses after NAT, as seen from the other side */
+		c.nat_src = dir[1].dst;
+		c.nat_sport = +(dir[1].dport ?? 0);
+		c.nat_dst = dir[1].src;
+		c.nat_dport = +(dir[1].sport ?? 0);
+		c.tx_bytes = +(dir[0].bytes ?? 0);
+		c.tx_packets = +(dir[0].packets ?? 0);
+		c.rx_bytes = +(dir[1].bytes ?? 0);
+		c.rx_packets = +(dir[1].packets ?? 0);
+		c.acct = dir[0].bytes != null;
+
+		push(res.list, c);
+	}
+
+	fd.close();
+
+	res.total = length(res.list);
+	res.list = slice(sort(res.list, (a, b) =>
+		(b.tx_bytes + b.rx_bytes) - (a.tx_bytes + a.rx_bytes)), 0, limit);
+
+	return res;
+}
+
+function hwmon_dir(names) {
+	for (let d in glob('/sys/class/hwmon/hwmon*'))
+		if (trim_file(`${d}/name`) in names)
+			return d;
+
+	return null;
+}
+
+// SoC temperature (millidegrees) and two voltage monitor inputs (mV). Every
+// voltage read takes ~140 ms, so they are only read on request.
+function sensors(with_voltage) {
+	const res = {};
+	let d = hwmon_dir([ 'sf21_pvt', 'pvt_temp' ]);
+
+	if (d)
+		res.temp = read_int(`${d}/temp1_input`);
+
+	d = with_voltage ? hwmon_dir([ 'sf21_pvt', 'pvt_volt' ]) : null;
+
+	if (d) {
+		res.in1 = read_int(`${d}/in1_input`);
+		res.in2 = read_int(`${d}/in2_input`);
+	}
+
+	return res;
+}
+
+// The NPU counters of all ports from "ethtool -S" (npu_* entries): they
+// include the traffic the NPU forwards without the CPU.
+function npu_counters(names) {
+	const res = {};
+	let port = null;
+
+	const out = command('for p in ' + join(' ', names) +
+		'; do echo "@$p"; ethtool -S "$p" 2>/dev/null; done') ?? '';
+
+	for (let line in split(out, '\n')) {
+		if (substr(line, 0, 1) == '@') {
+			port = substr(line, 1);
+			continue;
+		}
+
+		const m = match(line, /^[ \t]*(npu_[a-z_]+): ([0-9]+)$/);
+
+		if (port && m) {
+			if (!res[port])
+				res[port] = {};
+
+			res[port][m[1]] = +m[2];
+		}
+	}
+
+	return res;
+}
+
+// Offloaded tc objects of a port: the root qdisc and its child, and the
+// number of ingress filters, of them in hardware.
+function port_tc(name) {
+	const res = { qdisc: [], filters: 0, filters_hw: 0 };
+
+	for (let q in (json_command(`tc -j qdisc show dev ${name} 2>/dev/null`) ?? [])) {
+		if (q.kind in [ 'mq', 'fq_codel', 'noqueue', 'pfifo_fast', 'clsact' ])
+			continue;
+
+		push(res.qdisc, {
+			kind: q.kind,
+			handle: q.handle,
+			root: !!q.root,
+			offloaded: !!q.offloaded
+		});
+	}
+
+	for (let f in (json_command(`tc -j filter show dev ${name} ingress 2>/dev/null`) ?? [])) {
+		if (f.kind != 'flower' || !f.options)
+			continue;
+
+		res.filters++;
+
+		if (f.options.in_hw)
+			res.filters_hw++;
+	}
+
+	return res;
+}
+
+function ports() {
+	const res = [];
+	const names = [];
+
+	for (let d in glob('/sys/class/net/eth*'))
+		if (basename(readlink(`${d}/device/driver`)) == 'sfxgmac')
+			push(names, basename(d));
+
+	const npu = npu_counters(names);
+
+	for (let name in sort(names)) {
+		const d = `/sys/class/net/${name}`;
+		const st = `${d}/statistics`;
+
+		push(res, {
+			name,
+			master: basename(readlink(`${d}/master`)),
+			up: trim_file(`${d}/operstate`) == 'up',
+			speed: read_int(`${d}/speed`),
+			duplex: trim_file(`${d}/duplex`),
+			rx_bytes: read_int(`${st}/rx_bytes`),
+			tx_bytes: read_int(`${st}/tx_bytes`),
+			npu: npu[name] ?? null,
+			tc: port_tc(name)
+		});
+	}
+
+	return res;
+}
+
+// Bridge FDB entries the NPU switches by itself.
+function fdb() {
+	let total = 0, offloaded = 0;
+
+	for (let e in (json_command('bridge -j fdb show 2>/dev/null') ?? [])) {
+		if (!e.master || e.state == 'permanent')
+			continue;
+
+		total++;
+
+		if ('offload' in (e.flags ?? []))
+			offloaded++;
+	}
+
+	return { total, offloaded };
+}
+
+// Multicast routes, and those of them the NPU forwards. Only the full version
+// of ip knows them, without it the second number is null.
+function mroutes() {
+	const res = { total: 0, offloaded: null };
+
+	for (let f in [ '/proc/net/ip_mr_cache', '/proc/net/ip6_mr_cache' ])
+		res.total += max(length(split(trim(readfile(f) ?? ''), '\n')) - 1, 0);
+
+	if (!res.total)
+		return res;
+
+	for (let family in [ '-4', '-6' ]) {
+		const routes = json_command(`ip -j ${family} mroute show table all 2>/dev/null`);
+
+		if (type(routes) == 'array')
+			res.offloaded = (res.offloaded ?? 0) + length(filter(routes, r => 'offload' in r));
+	}
+
+	return res;
+}
+
+function cpu() {
+	const line = split(readfile('/proc/stat') ?? '', '\n')[0];
+	const v = map(slice(split(trim(line), /[ \t]+/), 1), x => +x);
+	let total = 0;
+
+	for (let x in v)
+		total += x;
+
+	/* idle + iowait */
+	return { total, idle: (v[3] ?? 0) + (v[4] ?? 0) };
+}
+
+const methods = {
+	getConnections: {
+		args: { limit: 200 },
+		call: function(req) {
+			const limit = +(req.args.limit ?? 200);
+
+			return connections((limit > 0 && limit <= 2000) ? limit : 200);
+		}
+	},
+
+	getStatus: {
+		args: { voltage: false },
+		call: function(req) {
+			return {
+				driver: stat('/sys/bus/platform/drivers/sf_dpns') != null,
+				flows: flows(),
+				fdb: fdb(),
+				mroutes: mroutes(),
+				sensors: sensors(req.args.voltage),
+				ports: ports(),
+				cpu: cpu()
+			};
+		}
+	}
+};
+
+return { 'luci.sf21-npu': methods };
