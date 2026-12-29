@@ -19,7 +19,7 @@ Signed-off-by: Mateusz Trzesiński <matjss3346@gmail.com>
  #include <linux/tc_act/tc_csum.h>
  #include <net/flow_offload.h>
  #include <net/netfilter/nf_flow_table.h>
-@@ -119,7 +120,7 @@
+@@ -119,7 +120,7 @@ static int nf_flow_rule_match(struct nf_
  	mask->meta.ingress_ifindex = 0xffffffff;
  
  	if (tuple->encap_num > 0 && !(tuple->in_vlan_ingress & BIT(0)) &&
@@ -28,7 +28,7 @@ Signed-off-by: Mateusz Trzesiński <matjss3346@gmail.com>
  		NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_VLAN, vlan);
  		nf_flow_rule_vlan_match(&key->vlan, &mask->vlan,
  					tuple->encap[0].id,
-@@ -129,7 +130,7 @@
+@@ -129,7 +130,7 @@ static int nf_flow_rule_match(struct nf_
  	}
  
  	if (tuple->encap_num > 1 && !(tuple->in_vlan_ingress & BIT(1)) &&
@@ -37,7 +37,7 @@ Signed-off-by: Mateusz Trzesiński <matjss3346@gmail.com>
  		if (vlan_encap) {
  			NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_CVLAN,
  					  cvlan);
-@@ -718,7 +719,7 @@
+@@ -718,7 +719,7 @@ nf_flow_rule_route_common(struct net *ne
  		if (tuple->in_vlan_ingress & BIT(i))
  			continue;
  
@@ -46,7 +46,7 @@ Signed-off-by: Mateusz Trzesiński <matjss3346@gmail.com>
  			entry = flow_action_entry_next(flow_rule);
  			if (!entry)
  				return -1;
-@@ -744,6 +745,7 @@
+@@ -744,6 +745,7 @@ nf_flow_rule_route_common(struct net *ne
  			entry->pppoe.sid = other_tuple->encap[i].id;
  			break;
  		case htons(ETH_P_8021Q):

@@ -98,7 +98,7 @@ Signed-off-by: Mateusz Trzesiński <matjss3346@gmail.com>
  	iph = ipv6_hdr(seg);
 --- a/net/ipv6/tcpv6_offload.c
 +++ b/net/ipv6/tcpv6_offload.c
-@@ -134,6 +134,14 @@ static struct sk_buff *__tcpv6_gso_segme
+@@ -137,6 +137,14 @@ static struct sk_buff *__tcpv6_gso_segme
  	struct tcphdr *th2;
  	struct ipv6hdr *iph2;
  

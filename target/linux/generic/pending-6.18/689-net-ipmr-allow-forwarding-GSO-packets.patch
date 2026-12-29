@@ -14,7 +14,7 @@ Signed-off-by: Mateusz Trzesiński <matjss3346@gmail.com>
 ---
 --- a/net/ipv4/ipmr.c
 +++ b/net/ipv4/ipmr.c
-@@ -1911,6 +1911,7 @@ static int ipmr_prepare_xmit(struct net
+@@ -1919,6 +1919,7 @@ static int ipmr_prepare_xmit(struct net
  	struct rtable *rt;
  	struct flowi4 fl4;
  	int    encap = 0;
@@ -22,7 +22,7 @@ Signed-off-by: Mateusz Trzesiński <matjss3346@gmail.com>
  
  	vif_dev = vif_dev_read(vif);
  	if (!vif_dev)
-@@ -1943,7 +1944,9 @@ static int ipmr_prepare_xmit(struct net
+@@ -1951,7 +1952,9 @@ static int ipmr_prepare_xmit(struct net
  			return -1;
  	}
  

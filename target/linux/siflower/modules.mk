@@ -30,6 +30,37 @@ endef
 
 $(eval $(call KernelPackage,phy-sf21-usb))
 
+define KernelPackage/hwmon-sf21-pvt
+  TITLE:=Siflower SF21 PVT monitor
+  KCONFIG:=CONFIG_SENSORS_SF21_PVT
+  DEPENDS:=@TARGET_siflower_sf21 +kmod-hwmon-core
+  SUBMENU:=$(HWMON_MENU)
+  FILES:=$(LINUX_DIR)/drivers/hwmon/sf21-pvt.ko
+  AUTOLOAD:=$(call AutoProbe,sf21-pvt)
+endef
+
+define KernelPackage/hwmon-sf21-pvt/description
+  Support for the temperature sensor and the voltage monitor of the
+  Siflower SF21A6826 and SF21H8898 SoCs.
+endef
+
+$(eval $(call KernelPackage,hwmon-sf21-pvt))
+define KernelPackage/pwm-sf21
+  SUBMENU:=$(OTHER_MENU)
+  TITLE:=Siflower SF21 PWM support
+  DEPENDS:=@TARGET_siflower_sf21
+  KCONFIG:= \
+	CONFIG_PWM=y \
+	CONFIG_PWM_SAMSUNG
+  FILES:=$(LINUX_DIR)/drivers/pwm/pwm-samsung.ko
+  AUTOLOAD:=$(call AutoProbe,pwm-samsung)
+endef
+
+define KernelPackage/pwm-sf21/description
+  Support for the PWM controllers of the Siflower SF21 SoCs.
+endef
+
+$(eval $(call KernelPackage,pwm-sf21))
 
 define KernelPackage/crypto-hw-siflower
   TITLE:=Siflower SF21 hardware crypto engine

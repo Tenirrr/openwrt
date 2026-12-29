@@ -170,14 +170,13 @@ static int xgmac_dma_poll_rx(struct xgmac_rxq *rxq, int budget)
 		entry = next_entry;
 		buf = &rxq->buf_pool[entry];
 
-		/* check if owned by the DMA otherwise go ahead */
+		/* The DMA writes the context descriptor last. Check its OWN
+		 * bit before reading either descriptor.
+		 */
 		if (unlikely(le32_to_cpu(READ_ONCE(rxq->dma_rx[entry + 1].des3)) &
 			     XGMAC_RDES3_OWN))
 			break;
 
-		/* The DMA writes the context descriptor last: read the rest of
-		 * both descriptors only after its OWN bit.
-		 */
 		dma_rmb();
 		rx = __READ_ONCE(*(struct xgmac_dma_desc_rx *)&rxq->dma_rx[entry]);
 
@@ -197,9 +196,9 @@ static int xgmac_dma_poll_rx(struct xgmac_rxq *rxq, int budget)
 		rdes0 = le32_to_cpu(rx.norm.des0);
 		/* IVPORT is 6 bits wide, but the port table has only 27 entries. */
 		id = FIELD_GET(XGMAC_RDES0_IVPORT, rdes0);
-		/* the field is wider than the port table */
 		if (unlikely(id >= ARRAY_SIZE(priv->ndevs)))
 			continue;
+
 		netdev = priv->ndevs[id];
 		if (unlikely(!netdev))
 			continue;
